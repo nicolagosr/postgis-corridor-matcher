@@ -1,0 +1,62 @@
+# One command: `docker compose up --build`
+#   - db   : PostgreSQL 16 + PostGIS 3.4
+#   - app  : Spring Boot API on :8080, schema migrated by Flyway on startup
+#
+# Optional real routing (needs a prepared OSM extract, see scripts/osrm-prepare.sh):
+#   CORRIDOR_ROUTING_PROVIDER=osrm docker compose --profile osrm up --build
+name: postgis-corridor-matcher
+
+services:
+  db:
+    image: postgis/postgis:16-3.4-alpine
+    # Local development credentials only (corridor/corridor). Never reuse them in
+    # any shared or deployed environment; inject real ones via DB_* variables.
+    environment:
+      POSTGRES_DB: corridor
+      POSTGRES_USER: corridor
+      POSTGRES_PASSWORD: corridor
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP on purpose: during first-boot init the image runs a temporary
+      # server on the Unix socket only, and a socket check would report healthy
+      # before the real server accepts connections.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U corridor -d corridor"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  app:
+    build: .
+    restart: on-failure
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/corridor
+      DB_USER: corridor
+      DB_PASSWORD: corridor
+      CORRIDOR_ROUTING_PROVIDER: ${CORRIDOR_ROUTING_PROVIDER:-deterministic}
+      CORRIDOR_ROUTING_OSRM_BASE_URL: http://osrm:5000
+      CORRIDOR_SEED_ON_STARTUP: ${CORRIDOR_SEED_ON_STARTUP:-false}
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health | grep -q UP"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+
+  osrm:
+    profiles: ["osrm"]
+    image: ghcr.io/project-osrm/osrm-backend:latest
+    command: osrm-routed --algorithm mld /data/${OSRM_REGION:-region}.osrm
+    volumes:
+      - ./osrm-data:/data:ro
+    ports:
+      - "${OSRM_PORT:-5000}:5000"
+
+volumes:
+  db-data:
