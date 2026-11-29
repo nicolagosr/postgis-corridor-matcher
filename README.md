@@ -1,0 +1,410 @@
+# postgis-corridor-matcher
+
+A corridor-based spatial matching engine for shared trips **and** parcels, built on
+PostgreSQL 16 + PostGIS 3.4, Java 21 and Spring Boot 3.4.
+
+Given a driver's route (a full road polyline plus a departure *window*), it finds every
+passenger or parcel whose pickup **and** drop-off lie within the driver's detour radius,
+**in the direction of travel**, inside an overlapping time window, and that fits in the
+vehicle **on every segment of the route it occupies**. The same question can be asked from
+either side (trip → demands, demand → trips), or for a route nobody has published yet
+("who would I serve if I drove Parramatta → CBD on Friday morning?").
+
+The matching logic is a few dozen lines of SQL. Most of the engineering goes into keeping
+that SQL **correct** (one predicate, enforced symmetry, database-level invariants),
+**fast** (index-assisted plans that the build verifies), and **safe under concurrency**
+(totally ordered pessimistic locks and per-segment occupancy).
+
+```
+docker compose up --build        # PostGIS + API on :8080, schema migrated by Flyway
+./mvnw test                      # 68 tests, real PostGIS via Testcontainers, incl. query-plan checks
+```
+
+---
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Architecture](#architecture)
+- [How a match is decided](#how-a-match-is-decided)
+- [Geography vs geometry](#geography-vs-geometry)
+- [Match lifecycle, locking and occupancy](#match-lifecycle-locking-and-occupancy)
+- [Testing strategy](#testing-strategy)
+- [Benchmark](#benchmark)
+- [Configuration](#configuration)
+- [Scope](#scope)
+- [Architecture Decision Records](#architecture-decision-records)
+
+---
+
+## Quick start
+
+Requirements: Docker. (Java 21 only if you want to run the tests or the app outside Docker.)
+
+```bash
+docker compose up --build
+# Ports are overridable if 5432/8080 are taken:
+POSTGRES_PORT=5434 APP_PORT=8088 docker compose up --build
+```
+
+Publish a trip, a parcel demand, find matches, propose and accept:
+
+```bash
+API=http://localhost:8080/api/v1
+
+TRIP=$(curl -s -X POST $API/trips -H 'Content-Type: application/json' -d '{
+  "driverId": "11111111-1111-1111-1111-111111111111",
+  "waypoints": [{"lat": -33.8150, "lon": 151.0036}, {"lat": -33.8700, "lon": 151.2070}],
+  "departureWindow": {"from": "2030-12-01T07:00:00+11:00", "to": "2030-12-01T08:30:00+11:00"},
+  "detourRadiusM": 3000,
+  "capacity": {"seats": 3, "parcels": {"volumeL": 200, "weightKg": 40, "acceptsFragile": true}}
+}' | jq -r .id)
+
+DEMAND=$(curl -s -X POST $API/demands -H 'Content-Type: application/json' -d '{
+  "requesterId": "22222222-2222-2222-2222-222222222222",
+  "origin": {"lat": -33.840, "lon": 151.06}, "destination": {"lat": -33.873, "lon": 151.19},
+  "window": {"from": "2030-12-01T07:30:00+11:00", "to": "2030-12-01T09:00:00+11:00"},
+  "load": {"type": "PARCEL", "volumeL": 30, "weightKg": 4.5, "fragile": true}
+}' | jq -r .id)
+
+curl -s $API/trips/$TRIP/matches | jq          # demand along this trip, in pickup order
+curl -s $API/demands/$DEMAND/matches | jq      # trips for this demand, least detour first
+
+MATCH=$(curl -s -X POST $API/matches -H 'Content-Type: application/json' \
+  -d "{\"tripId\":\"$TRIP\",\"demandId\":\"$DEMAND\"}" | jq -r .id)
+curl -s -X POST $API/matches/$MATCH/transitions -H 'Content-Type: application/json' -d '{"to":"ACCEPTED"}' | jq
+```
+
+Load 50,000 trips + 50,000 demands along synthetic Sydney and Melbourne corridors (≈5 s):
+
+```bash
+curl -s -X POST "$API/admin/seed?trips=50000&demands=50000"
+# or at boot, into an empty database:
+CORRIDOR_SEED_ON_STARTUP=true docker compose up --build
+```
+
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/v1/trips` | Route the waypoints and publish a trip |
+| `GET` | `/api/v1/trips/{id}` | Trip with its full polyline |
+| `GET` | `/api/v1/trips/{id}/matches` | Candidate demands, in pickup order |
+| `POST` | `/api/v1/demands` | Publish a `PASSENGER` or `PARCEL` demand |
+| `GET` | `/api/v1/demands/{id}/matches` | Candidate trips, least total detour first |
+| `POST` | `/api/v1/demands/{id}/withdraw` | Withdraw an uncommitted demand |
+| `POST` | `/api/v1/prospective-trips/demand?sample=20` | **Inverse demand** for an unpublished route |
+| `POST` | `/api/v1/matches` | Propose a (trip, demand) pair |
+| `POST` | `/api/v1/matches/{id}/transitions` | `{"to": "ACCEPTED" \| "REJECTED" \| "CANCELLED" \| "COMPLETED" \| "NO_SHOW"}` |
+| `POST` | `/api/v1/admin/seed` | Synthetic benchmark load (disable outside dev) |
+
+Errors are [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details; 409s carry a
+stable `code` (`CAPACITY_EXCEEDED`, `ILLEGAL_TRANSITION`, `DEMAND_UNAVAILABLE`, …).
+
+### Real routing (optional)
+
+By default trips are routed by `DeterministicCorridorRouter`, which needs no map data and
+makes every test reproducible. To route over real roads with OSRM:
+
+```bash
+OSRM_PBF_URL=https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf \
+  ./scripts/osrm-prepare.sh
+CORRIDOR_ROUTING_PROVIDER=osrm docker compose --profile osrm up --build
+```
+
+---
+
+## Architecture
+
+A modular monolith. Each package exposes interfaces and immutable records at its root;
+the `Jdbc*` implementations are package-private, so the only way into a module is its
+contract. Flyway is the sole owner of the schema.
+
+```mermaid
+flowchart LR
+    subgraph web["web (HTTP adapters)"]
+        TC[TripController]
+        DC[DemandController]
+        PC[ProspectiveTripController]
+        MC[MatchController]
+        SC[SeedController]
+    end
+
+    subgraph trips
+        TS([TripService]) -.impl.- JTS[JdbcTripService]
+    end
+    subgraph demands
+        DS([DemandService]) -.impl.- JDS[JdbcDemandService]
+    end
+    subgraph matching
+        ME([MatchingEngine]) -.impl.- JME[JdbcMatchingEngine]
+        MS([MatchService]) -.impl.- JMS[JdbcMatchService]
+        SQL[[MatchingSql<br/>single predicate]]
+    end
+    subgraph routing
+        R([Router]) -.impl.- DR[DeterministicCorridorRouter]
+        R -.impl.- OR[OsrmRouter]
+    end
+    subgraph seed
+        SS[SyntheticCorridorSeeder]
+    end
+
+    TC --> TS & ME
+    DC --> DS & ME
+    PC --> R & ME
+    MC --> MS
+    SC --> SS
+    JTS --> R
+    JMS --> ME & TS & DS
+    JME --> SQL
+
+    JTS & JDS & JME & JMS & SS --> PG[(PostgreSQL 16<br/>+ PostGIS 3.4)]
+    OR -. HTTP .-> OSRM[(OSRM)]
+    FW[Flyway V1] --> PG
+```
+
+```
+src/main/java/dev/corridormatcher
+├── shared/     GeoPoint, Polyline, TimeWindow, SpatialLimits, base exceptions
+├── routing/    Router ← OsrmRouter | DeterministicCorridorRouter
+├── trips/      TripService, Trip, TripDraft, VehicleCapacity (seats + parcel capacity)
+├── demands/    DemandService, Demand, sealed Load = PassengerLoad | ParcelLoad
+├── matching/   MatchingEngine, MatchService, MatchStatus, MatchingSql ← the core
+├── seed/       SyntheticCorridorSeeder (set-based, reproducible via setseed)
+└── web/        REST controllers + problem-detail mapping
+src/main/resources/db/migration/V1__init_postgis_schema.sql
+```
+
+---
+
+## How a match is decided
+
+A demand `d` is a candidate for a trip `t` iff **all** of the following hold. They are
+defined once, in [`MatchingSql`](src/main/java/dev/corridormatcher/matching/MatchingSql.java),
+and four queries are assembled from that one definition: `BY_TRIP`, `BY_DEMAND`, `BY_PAIR`
+(re-validating a proposal) and `PROSPECTIVE_TRIP` (inverse demand).
+
+1. `t` is `PUBLISHED` and its departure window has not ended.
+2. `d` is in the `available_demands` view: `OPEN`, not expired, and without a committed
+   (`ACCEPTED` / `COMPLETED` / `NO_SHOW`) match.
+3. `t.departure_window && d.time_window`: the windows overlap.
+4. `t.driver_id <> d.requester_id`.
+5. Origin **and** destination within `t.detour_radius_m` metres of the route, measured on
+   `geography`, with the **dual `ST_DWithin`** described below.
+6. `ST_LineLocatePoint(route, origin) < ST_LineLocatePoint(route, destination)`: pickup
+   comes before drop-off **along the polyline** (direction of travel).
+7. The empty vehicle can carry the load: `seats_total >= seats_needed` for passengers;
+   volume, weight and fragility for parcels.
+
+### The dual `ST_DWithin`
+
+```sql
+-- (1) constant pre-filter: the only form a GiST index can use
+AND ST_DWithin(t.route_geom::geography, d.origin_point::geography, 20000)
+-- (2) the real, per-trip radius, evaluated on the survivors
+AND ST_DWithin(t.route_geom::geography, d.origin_point::geography, t.detour_radius_m)
+```
+
+To search an R-tree the planner has to know how far to expand the search box *before*
+the scan starts. When the search is anchored on a demand, the radius `t.detour_radius_m`
+lives in the very rows being searched, so on its own it can't drive the index. The
+constant `20000` can. It never drops a true match, because the
+`detour_radius_within_ceiling` CHECK guarantees no trip exceeds it. `QueryPlanIT` checks
+that the Java constant and the CHECK stay the same number, and includes a negative
+control showing the route index **disappears from the plan** when the constant is removed.
+See [ADR 002](docs/adr/002-dual-stdwithin-gist-indexing.md).
+
+---
+
+## Geography vs geometry
+
+Each spatial operation is evaluated in the type that makes it correct:
+
+```mermaid
+flowchart TB
+    subgraph stored["Stored as GEOMETRY(…, 4326)"]
+        RG["trips.route_geom<br/>LineString"]
+        OP["demands.origin_point<br/>Point"]
+        DP["demands.destination_point<br/>Point"]
+    end
+
+    subgraph geog["Cast to ::geography (metres on the spheroid)"]
+        DW["ST_DWithin(…, 20000)<br/>index-assisted pre-filter"]
+        DW2["ST_DWithin(…, t.detour_radius_m)<br/>exact per-trip radius"]
+        DI["ST_Distance → pickup/dropoff detour (m)"]
+        IX[("GiST on (col::geography)<br/>functional index — must match<br/>the cast expression exactly")]
+    end
+
+    subgraph geom["Kept as geometry (linear referencing)"]
+        LL["ST_LineLocatePoint(route, point)<br/>→ fraction ∈ [0, 1]"]
+        DIR{"pickup_fraction<br/>&lt; dropoff_fraction"}
+    end
+
+    RG & OP & DP --> DW --> DW2 --> DI
+    IX -. serves .-> DW
+    RG & OP & DP --> LL --> DIR
+    DIR -->|true| OK([candidate])
+    DIR -->|false| NO([wrong direction: discarded])
+```
+
+* **Distances are `geography`.** In SRID 4326 a bare `ST_DWithin(geom, geom, 5000)`
+  means 5000 **degrees**, which is the whole planet. Every metric predicate casts, and
+  the GiST indexes are built on the cast expression, or the planner can't use them.
+* **Linear referencing is `geometry`.** `ST_LineLocatePoint` has no geography variant.
+  The fraction it returns is what tells pickup from drop-off, and it's persisted with the
+  match so per-segment occupancy is pure arithmetic over `matches`.
+
+See [ADR 004](docs/adr/004-polyline-routing-and-direction-invariants.md).
+
+---
+
+## Match lifecycle, locking and occupancy
+
+```mermaid
+stateDiagram-v2
+    [*] --> PROPOSED: POST /matches<br/>(re-validated by BY_PAIR)
+    PROPOSED --> ACCEPTED: occupancy + availability<br/>checked under lock
+    PROPOSED --> REJECTED
+    PROPOSED --> CANCELLED
+    ACCEPTED --> COMPLETED
+    ACCEPTED --> NO_SHOW
+    ACCEPTED --> CANCELLED: frees its segment
+    REJECTED --> [*]
+    CANCELLED --> [*]
+    COMPLETED --> [*]
+    NO_SHOW --> [*]
+```
+
+**Totally ordered pessimistic locks.** Every transition locks **trip → match → demand**,
+always in that order, with `SELECT … FOR NO KEY UPDATE`. A deadlock needs two transactions
+taking locks in opposite orders, and one global order rules that out. `NO KEY UPDATE`
+rather than `UPDATE` means proposals, whose foreign-key checks take `KEY SHARE`, never
+queue behind an in-flight acceptance.
+
+* Two acceptances on the **same trip** serialise on the trip lock, so the second sees the
+  first's commit before it computes occupancy.
+* Two drivers accepting the **same demand** hold different trip locks and meet on the
+  demand lock. The loser re-reads `available_demands` and gets `DEMAND_UNAVAILABLE`. The
+  partial unique index `uq_matches_demand_committed` is the database-level backstop.
+
+**Per-segment occupancy.** The engine checks the *empty* vehicle (an upper bound).
+Acceptance checks the real load: each accepted match occupies the half-open interval
+`[pickup_fraction, dropoff_fraction)`, so one seat can serve A→B and then B→C. Occupancy
+is a step function, and its maximum over a segment is reached at a rising edge, so the
+`OCCUPANCY` query only evaluates the load at the incoming pickup plus every accepted pickup
+inside the segment. Seats, parcel volume and parcel weight peak independently.
+
+---
+
+## Testing strategy
+
+```bash
+./mvnw test   # unit + integration, against a real postgis/postgis:16-3.4 container
+```
+
+No H2, no mocks of the database: the engine *is* PostGIS functions, GiST indexes and
+planner behaviour.
+
+| Suite | What it pins down |
+|---|---|
+| `MatchingEngineIT` | Wrong direction discarded (straight and L-shaped polylines); geodesic radius at 4 km in / 6 km out; per-trip radius; disjoint, touching (half-open) and overlapping windows; expired demand; seats, parcel volume / weight / fragility; mixed passenger + parcel trips; own demand excluded; committed and withdrawn demand disappear; **exact symmetry** of `BY_TRIP` vs `BY_DEMAND` vs `BY_PAIR` over a randomised 5×60 grid; **inverse demand equals what the published trip matches**. |
+| `OccupancyAndConcurrencyIT` | Disjoint legs share a seat; overlapping legs over capacity rejected; peak found at an *interior* breakpoint; multi-seat bookings; parcel volume/weight per segment; cancellation frees capacity; state machine under lock; **12 concurrent accepts on a 3-seat trip → exactly 3**; **one demand on 6 trips → exactly 1**; **a shuffled 48-task accept/cancel storm across trips → zero deadlocks, no double-commit, no oversell**; withdraw racing accept. |
+| `QueryPlanIT` | Loads 5k + 5k rows, runs `EXPLAIN (FORMAT JSON)` on the **engine's own SQL strings**, walks the plan tree and **fails the build on a `Seq Scan`** over `trips`/`demands`, or if no `Index Scan`/`Bitmap Index Scan` hits the geography GiST indexes. Also: negative control without the constant pre-filter; `CHECK` ↔ `SpatialLimits.MAX_DETOUR_RADIUS_M` sync; indexes defined on the `::geography` expression. |
+| `ApiIT` | Full lifecycle over HTTP, polymorphic JSON, 201/400/404/409 problem details, inverse-demand endpoint persists nothing. |
+| `SyntheticCorridorSeederIT` | Seeded rows satisfy every CHECK and produce matches; same seed ⇒ same geometry. |
+| Unit tests | `MatchStatus` transition table, both routers (OSRM via `MockRestServiceServer`), Java-side invariants mirroring the CHECKs. |
+
+---
+
+## Benchmark
+
+```bash
+./mvnw test -Dtest=CorridorBenchmarkIT -Dbenchmark=true   # writes target/benchmark.md
+```
+
+Two datasets of **50,000 trips + 50,000 demands** each, measured with
+`EXPLAIN (ANALYZE, FORMAT JSON)` on the engine's real SQL over 25 anchors. Each index
+variant is created or dropped inside a transaction that is rolled back.
+
+* **metro**: the synthetic seeder. Six arterial corridors in Sydney and Melbourne,
+  windows spread over 7 days. Space is weakly selective (corridors converge on each
+  CBD); time is strongly selective.
+* **national**: short trips and demands spread uniformly over continental Australia.
+  Space is strongly selective.
+
+| Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) | `BY_DEMAND` access path on `trips` |
+|---|---|---:|---:|---|
+| metro | V1 as shipped (spatial GiST + temporal GiST) | 6.36 / 11.11 | 13.43 / 15.63 | Index Scan (`idx_trips_route_geog`) |
+| metro | no spatial GiST (temporal only) | 2.06 / 3.98 | 2.93 / 3.80 | Index Scan (`idx_trips_departure_window`) |
+| metro | **no GiST at all** | **206.00** / 227.17 | **1744.36** / 3107.28 | **Seq Scan** |
+| metro | V1 + composite GiST (window, geography) | 2.50 / 6.35 | 3.98 / 6.54 | Index Scan (`bx_trips`) |
+| national | V1 as shipped (spatial GiST + temporal GiST) | 0.23 / 1.25 | 0.27 / 0.93 | Index Scan (`idx_trips_route_geog`) |
+| national | no spatial GiST (temporal only) | 2.28 / 4.37 | 1.88 / 2.87 | Index Scan (`idx_trips_departure_window`) |
+| national | **no GiST at all** | **1797.49** / 2394.30 | **1416.52** / 2350.33 | **Seq Scan** |
+| national | V1 + composite GiST (window, geography) | 0.30 / 0.39 | 0.64 / 3.00 | Index Scan (`bx_trips`) |
+
+<sub>Apple A18 Pro laptop, Docker VM with 6 vCPUs / 4 GB, `postgis/postgis:16-3.4-alpine`
+(amd64 image under emulation). Absolute numbers are pessimistic; the ratios are what
+matter.</sub>
+
+**Reading the table**
+
+1. **GiST indexes make the difference between O(n) and interactive.** Without them,
+   `BY_DEMAND` is a `Seq Scan` over 50k polylines at 1.4–1.7 s median. Depending on the
+   query and dataset, that is **30× to 7,800× slower**. `QueryPlanIT` exists to keep that regression out of `main`.
+2. **Which dimension is selective depends on how the data is distributed.** Nationally,
+   space prunes almost everything (0.27 ms vs 1.88 ms temporal-only). In a dense metro,
+   a 20 km box around a CBD-bound corridor holds a large share of the city, and the
+   7-day window spread is the better filter. On metro data the planner still picks the
+   spatial index, which is 3–5× slower than the best available plan.
+3. **The robust fix is measured, not guessed.** A composite GiST over `(window, geography)`
+   is within a small factor of the best plan on **both** datasets. It is the candidate for
+   V2; [ADR 002](docs/adr/002-dual-stdwithin-gist-indexing.md) records the trade-off
+   (write amplification, index size) and why V1 ships the single-dimension indexes.
+
+---
+
+## Configuration
+
+| Property / env var | Default | Meaning |
+|---|---|---|
+| `corridor.routing.provider` / `CORRIDOR_ROUTING_PROVIDER` | `deterministic` | `deterministic` or `osrm` |
+| `corridor.routing.osrm.base-url` / `CORRIDOR_ROUTING_OSRM_BASE_URL` | `http://localhost:5000` | OSRM endpoint |
+| `corridor.routing.osrm.timeout` | `5s` | Connect + read timeout |
+| `corridor.seed.endpoint-enabled` / `CORRIDOR_SEED_ENDPOINT_ENABLED` | `true` | Expose `POST /api/v1/admin/seed` |
+| `corridor.seed.on-startup` / `CORRIDOR_SEED_ON_STARTUP` | `false` | Seed once into an empty DB at boot |
+| `corridor.seed.trips` / `.demands` | `50000` | Rows for the startup seed |
+| `DB_URL`, `DB_USER`, `DB_PASSWORD`, `DB_POOL_SIZE` | local `corridor` DB | Datasource |
+
+The default `corridor`/`corridor` credentials in `docker-compose.yml`, `application.yml` and the
+test container are **local development credentials only**. Any shared or deployed environment
+must supply its own through `DB_URL`, `DB_USER` and `DB_PASSWORD`.
+
+---
+
+## Scope
+
+This repository is the spatial matching core only. **Deliberately out of scope:** pricing,
+payments, identity/authentication (actor ids are plain request fields), notifications,
+and any region-specific regulation. Those concerns belong to the product around the
+engine, and leaving them out keeps the core legible and reusable.
+
+Known simplifications, each a reasonable next step:
+
+* Proposals do not reserve capacity; only `ACCEPTED` matches occupy segments.
+* Detour is the geodesic distance from the polyline, not the extra driving time a
+  re-route would cost. A routed detour check would run on the (small) candidate set.
+* `seed` is a benchmark tool; disable its endpoint in any shared environment.
+
+---
+
+## Architecture Decision Records
+
+| ADR | Decision |
+|---|---|
+| [001](docs/adr/001-jdbctemplate-over-jpa.md) | `JdbcTemplate` + native SQL over JPA/Hibernate |
+| [002](docs/adr/002-dual-stdwithin-gist-indexing.md) | Dual `ST_DWithin` with a constant ceiling, functional GiST on `::geography` |
+| [003](docs/adr/003-polymorphic-passenger-parcel-domain.md) | One engine, one table, a sealed `Load` for passengers and parcels |
+| [004](docs/adr/004-polyline-routing-and-direction-invariants.md) | Full-resolution polylines behind a `Router`; direction as a database invariant |
+
+## License
+
+[Apache License 2.0](LICENSE)
