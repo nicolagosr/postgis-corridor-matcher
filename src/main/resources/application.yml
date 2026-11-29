@@ -1,0 +1,42 @@
+spring:
+  application:
+    name: postgis-corridor-matcher
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/corridor}
+    username: ${DB_USER:corridor}
+    password: ${DB_PASSWORD:corridor}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+  flyway:
+    enabled: true
+  mvc:
+    problemdetails:
+      enabled: true
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+  threads:
+    virtual:
+      enabled: true
+
+corridor:
+  routing:
+    # deterministic | osrm
+    provider: ${CORRIDOR_ROUTING_PROVIDER:deterministic}
+    osrm:
+      base-url: ${CORRIDOR_ROUTING_OSRM_BASE_URL:http://localhost:5000}
+      timeout: 5s
+  seed:
+    # Exposes POST /api/v1/admin/seed. Disable in any shared environment.
+    endpoint-enabled: ${CORRIDOR_SEED_ENDPOINT_ENABLED:true}
+    on-startup: ${CORRIDOR_SEED_ON_STARTUP:false}
+    trips: ${CORRIDOR_SEED_TRIPS:50000}
+    demands: ${CORRIDOR_SEED_DEMANDS:50000}
+    random-seed: 42
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info

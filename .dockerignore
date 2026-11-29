@@ -1,0 +1,5 @@
+target/
+osrm-data/
+.git/
+.idea/
+*.iml
