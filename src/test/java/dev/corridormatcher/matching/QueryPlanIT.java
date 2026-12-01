@@ -13,7 +13,6 @@ import dev.corridormatcher.shared.SpatialLimits;
 import dev.corridormatcher.trips.Trip;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -118,10 +117,16 @@ class QueryPlanIT extends IntegrationTest {
         // Strip exactly the two constant ST_DWithin lines. What remains filters by
         // t.detour_radius_m, a per-row value a GiST cannot expand its search box by.
         String ceiling = ", " + SpatialLimits.MAX_DETOUR_RADIUS_M + ")";
-        String withoutCeiling = MatchingSql.BY_DEMAND.lines()
+        List<String> shipped = MatchingSql.BY_DEMAND.lines().toList();
+        List<String> kept = shipped.stream()
                 .filter(line -> !line.stripTrailing().endsWith(ceiling))
-                .collect(Collectors.joining("\n"));
-        assertThat(withoutCeiling).isNotEqualTo(MatchingSql.BY_DEMAND);
+                .toList();
+        // Counted, not compared as strings: rejoining the lines drops the trailing
+        // newline, so "differs from BY_DEMAND" holds even when nothing was stripped.
+        assertThat(shipped.size() - kept.size())
+                .as("constant ST_DWithin lines stripped from BY_DEMAND")
+                .isEqualTo(2);
+        String withoutCeiling = String.join("\n", kept);
 
         Plan plan = explain(withoutCeiling, demand.id());
 

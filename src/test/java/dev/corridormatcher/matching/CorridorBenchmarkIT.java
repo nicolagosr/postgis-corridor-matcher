@@ -11,7 +11,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
-import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -91,12 +90,15 @@ class CorridorBenchmarkIT extends IntegrationTest {
      */
     private static String withoutCeiling(String sql) {
         String ceiling = ", " + SpatialLimits.MAX_DETOUR_RADIUS_M + ")";
-        String stripped = sql.lines()
+        List<String> shipped = sql.lines().toList();
+        List<String> kept = shipped.stream()
                 .filter(line -> !line.stripTrailing().endsWith(ceiling))
-                .collect(Collectors.joining("\n"));
-        if (stripped.equals(sql)) {
-            throw new IllegalStateException("no constant pre-filter found to strip");
+                .toList();
+        if (shipped.size() - kept.size() != 2) {
+            throw new IllegalStateException("expected to strip the two constant pre-filter lines, stripped "
+                    + (shipped.size() - kept.size()));
         }
+        String stripped = String.join("\n", kept);
         return stripped;
     }
 
