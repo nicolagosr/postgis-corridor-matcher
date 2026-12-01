@@ -41,6 +41,10 @@ jobs:
             echo "rows per dataset: ${{ inputs.rows || '50000' }}"
             echo "commit: $GITHUB_SHA"
           } | tee target/environment.txt
+      - name: Print the plans
+        if: always()
+        run: |
+          for f in target/plans/*.txt; do echo "=== $f"; cat "$f"; echo; done
       - name: Summary
         if: always()
         run: |
@@ -85,7 +89,8 @@ jobs:
             echo "QueryPlanIT passed without the pre-filter: the guard is broken"
             exit 1
           fi
-          tail -n 80 target-output.log
+          grep -n -m1 -B2 -A6 'byDemandUsesRouteIndex' target-output.log || true
+          cat target/surefire-reports/*QueryPlanIT.txt | cut -c1-600 | head -n 150
       - uses: actions/upload-artifact@v4
         if: always()
         with:
