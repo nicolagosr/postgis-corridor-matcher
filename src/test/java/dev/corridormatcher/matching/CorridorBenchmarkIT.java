@@ -22,8 +22,13 @@ import org.springframework.transaction.support.TransactionTemplate;
  *
  * <pre>./mvnw test -Dtest=CorridorBenchmarkIT -Dbenchmark=true [-Dbenchmark.rows=50000]</pre>
  *
- * Two datasets of N trips + N demands each:
+ * Three datasets of N trips + N demands each:
  * <ul>
+ *   <li><b>metro-real</b> — real driving routes in Sydney and Melbourne between
+ *       places drawn from open population and OpenStreetMap data, with a
+ *       commuting time profile. Built by {@code scripts/dataset/build.sh} and
+ *       read from {@code -Dbenchmark.dataset} (default {@code dataset/});
+ *       skipped when the files are not there.</li>
  *   <li><b>metro</b> — the synthetic corridor seeder: six arterials in two cities,
  *       departure windows spread over seven days. Space is weakly selective here
  *       (every corridor converges on a CBD); time is strongly selective.</li>
@@ -33,6 +38,11 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Each index variant is created/dropped inside a transaction that is rolled back,
  * and measured with {@code EXPLAIN (ANALYZE, FORMAT JSON)} on the engine's real SQL
  * for a sample of anchors. Output: stdout and {@code target/benchmark.md}.
+ *
+ * <p>Reads are half of the trade-off. For each variant the benchmark also
+ * publishes {@value #PUBLISHES} trips one statement at a time, the way the
+ * application does, and reports the median cost of one insert and the size of
+ * the GiST indexes on {@code trips}.
  *
  * <p>One variant changes the query instead of the indexes: it keeps every V1
  * index and strips the two constant {@code ST_DWithin} lines, leaving only the
@@ -47,6 +57,18 @@ import org.springframework.transaction.support.TransactionTemplate;
 class CorridorBenchmarkIT extends IntegrationTest {
 
     private static final int SAMPLES = 25;
+    private static final int PUBLISHES = 500;
+
+    /** One more trip on a route somebody already drives: what publishing costs. */
+    private static final String PUBLISH_COPY = """
+            INSERT INTO trips (driver_id, route_geom, route_distance_m, route_duration_s,
+                               departure_window, detour_radius_m, seats_total,
+                               parcel_volume_l, parcel_weight_kg, accepts_fragile)
+            SELECT gen_random_uuid(), route_geom, route_distance_m, route_duration_s,
+                   departure_window, detour_radius_m, seats_total,
+                   parcel_volume_l, parcel_weight_kg, accepts_fragile
+              FROM trips WHERE id = ?
+            """;
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private static final String NATIONAL_TRIPS = """
@@ -139,8 +161,19 @@ class CorridorBenchmarkIT extends IntegrationTest {
                 "%,d trips + %,d demands per dataset; median / p95 `Execution Time` over %d anchors.%n%n",
                 rows, rows, SAMPLES));
         md.append("| Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) "
-                + "| `BY_DEMAND` access path on `trips` |\n");
-        md.append("|---|---|---:|---:|---|\n");
+                + "| `BY_DEMAND` access path on `trips` | Publish a trip, median (ms) "
+                + "| GiST on `trips` (MB) |\n");
+        md.append("|---|---|---:|---:|---|---:|---:|\n");
+
+        Path dataset = Path.of(System.getProperty("benchmark.dataset", "dataset"));
+        if (RealisticDataset.isAvailable(dataset)) {
+            RealisticDataset.load(jdbc, dataset, rows);
+            runDataset("metro-real", md);
+            jdbc.execute("TRUNCATE matches, demands, trips");
+        } else {
+            System.out.println("No dataset in " + dataset.toAbsolutePath()
+                    + ": skipping metro-real (run scripts/dataset/build.sh)");
+        }
 
         seeder.seed(rows, rows, 42);
         runDataset("metro", md);
@@ -176,9 +209,18 @@ class CorridorBenchmarkIT extends IntegrationTest {
                     writePlan(dataset + "-by-demand-" + v.planFile() + ".txt",
                             v.sql(MatchingSql.BY_DEMAND), demandIds.getFirst());
                 }
-                md.append(String.format(Locale.ROOT, "| %s | %s | %.2f / %.2f | %.2f / %.2f | %s |%n",
+                // Sized before the inserts below, which would only add to it.
+                double gistMb = jdbc.queryForObject("""
+                        SELECT coalesce(sum(pg_relation_size(i.indexrelid)), 0) / 1048576.0
+                          FROM pg_index i
+                          JOIN pg_class c ON c.oid = i.indexrelid
+                          JOIN pg_am a ON a.oid = c.relam
+                         WHERE i.indrelid = 'trips'::regclass AND a.amname = 'gist'
+                        """, Double.class);
+                double publish = publishCost(tripIds);
+                md.append(String.format(Locale.ROOT, "| %s | %s | %.2f / %.2f | %.2f / %.2f | %s | %.3f | %.1f |%n",
                         dataset, v.label(), byTrip.median(), byTrip.p95(),
-                        byDemand.median(), byDemand.p95(), byDemand.access()));
+                        byDemand.median(), byDemand.p95(), byDemand.access(), publish, gistMb));
                 status.setRollbackOnly();
             });
         }
@@ -200,6 +242,21 @@ class CorridorBenchmarkIT extends IntegrationTest {
         }
         times.sort(Double::compare);
         return new Timing(times.get(times.size() / 2), times.get((int) Math.ceil(times.size() * 0.95) - 1), access);
+    }
+
+    /** Median wall time of one single-row insert, every index maintained. */
+    private double publishCost(List<UUID> sources) {
+        List<Double> times = new ArrayList<>();
+        for (int i = -50; i < PUBLISHES; i++) { // the first 50 are warm-up
+            UUID source = sources.get(Math.floorMod(i, sources.size()));
+            long started = System.nanoTime();
+            jdbc.update(PUBLISH_COPY, source);
+            if (i >= 0) {
+                times.add((System.nanoTime() - started) / 1_000_000.0);
+            }
+        }
+        times.sort(Double::compare);
+        return times.get(times.size() / 2);
     }
 
     private JsonNode explain(String sql, UUID id) {

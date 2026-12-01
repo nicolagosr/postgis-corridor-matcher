@@ -9,3 +9,4 @@ osrm-data/
 .env.*
 *.log
 logs/
+/dataset/
