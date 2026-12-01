@@ -38,14 +38,17 @@ decoration.
 
 ## Measured consequences (50k + 50k, see README)
 
-* Without GiST, `BY_DEMAND` is a `Seq Scan` at about 1.4–1.7 s. With it: 0.27 ms
-  (national) and 13 ms (metro).
+* Without GiST, `BY_DEMAND` is a `Seq Scan` at about 0.6 s. With it: 0.23 ms
+  (national) and 17 ms (metro).
+* **Deleting the constant pre-filter** while keeping only the spatial GiST sends
+  `BY_DEMAND` back to a `Seq Scan` (138–144 ms). With the temporal GiST present the
+  planner enters through the departure window instead (2.3–4.3 ms), which hides the loss.
 * **The selective dimension depends on how the data is distributed.** On national data,
   space prunes almost everything. On dense metro corridors, the 20 km box is weakly
   selective and the time window is the better filter, yet the planner still picks the
-  spatial index and is 3–5× off the best plan.
+  spatial index and is 4–5× off the best plan.
 * A **composite GiST `(window, geography)`** was within a small factor of the best plan
-  on both distributions (metro 2.5 / 4.0 ms, national 0.30 / 0.64 ms for
+  on both distributions (metro 1.4 / 3.2 ms, national 0.27 / 0.28 ms for
   `BY_TRIP` / `BY_DEMAND`).
 
 ## Follow-up (proposed, not in V1)

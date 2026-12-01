@@ -1,0 +1,100 @@
+name: benchmark
+
+# Opt-in: the benchmark takes minutes and its numbers only mean something when
+# someone is going to read them. Run it by hand, or let it run on a pull request
+# that changes the benchmark itself.
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Trips and demands per dataset
+        default: "50000"
+  pull_request:
+    paths:
+      - .github/workflows/benchmark.yml
+      - src/test/java/dev/corridormatcher/matching/CorridorBenchmarkIT.java
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Run CorridorBenchmarkIT
+        run: ./mvnw -B test -Dtest=CorridorBenchmarkIT -Dbenchmark=true -Dbenchmark.rows=${{ inputs.rows || '50000' }}
+      - name: Record the environment
+        if: always()
+        run: |
+          mkdir -p target
+          {
+            echo "runner: $RUNNER_OS $RUNNER_ARCH ($ImageOS $ImageVersion)"
+            echo "cpu: $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) vCPUs"
+            echo "memory: $(free -h | awk '/^Mem:/ {print $2}')"
+            echo "docker: $(docker version --format '{{.Server.Version}}')"
+            echo "images:"
+            docker images --digests --format '  {{.Repository}}:{{.Tag}} {{.Digest}}' | grep -i postgis || true
+            echo "rows per dataset: ${{ inputs.rows || '50000' }}"
+            echo "commit: $GITHUB_SHA"
+          } | tee target/environment.txt
+      - name: Print the plans
+        if: always()
+        run: |
+          for f in target/plans/*.txt; do echo "=== $f"; cat "$f"; echo; done
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Benchmark'
+            cat target/benchmark.md 2>/dev/null || echo '_no benchmark.md produced_'
+            echo
+            echo '## Environment'
+            echo '```'
+            cat target/environment.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark
+          path: |
+            target/benchmark.md
+            target/environment.txt
+            target/plans/
+
+  # What the build says when someone "simplifies" the constant pre-filter away.
+  # The test run here is expected to FAIL; the job fails if it does not.
+  failing-build-example:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Strip the constant pre-filter from MatchingSql
+        run: |
+          f=src/main/java/dev/corridormatcher/matching/MatchingSql.java
+          sed -i '/, %1\$d)$/d' "$f"
+          git diff --stat --exit-code && { echo "nothing was stripped"; exit 1; } || git diff
+      - name: Run QueryPlanIT (must fail)
+        run: |
+          if ./mvnw -B test -Dtest=QueryPlanIT > target-output.log 2>&1; then
+            echo "QueryPlanIT passed without the pre-filter: the guard is broken"
+            exit 1
+          fi
+          grep -n -m1 -B2 -A6 'byDemandUsesRouteIndex' target-output.log || true
+          cat target/surefire-reports/*QueryPlanIT.txt | cut -c1-600 | head -n 150
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: failing-build-example
+          path: |
+            target-output.log
+            target/surefire-reports/*QueryPlanIT*

@@ -317,12 +317,18 @@ planner behaviour.
 ## Benchmark
 
 ```bash
-./mvnw test -Dtest=CorridorBenchmarkIT -Dbenchmark=true   # writes target/benchmark.md
+./mvnw test -Dtest=CorridorBenchmarkIT -Dbenchmark=true   # writes target/benchmark.md and target/plans/
 ```
+
+The same command runs on GitHub Actions: the `benchmark` workflow starts by hand
+(`workflow_dispatch`) or on a pull request that touches the benchmark, and uploads the
+table, the `EXPLAIN (ANALYZE, BUFFERS)` plans and the runner's environment.
 
 Two datasets of **50,000 trips + 50,000 demands** each, measured with
 `EXPLAIN (ANALYZE, FORMAT JSON)` on the engine's real SQL over 25 anchors. Each index
-variant is created or dropped inside a transaction that is rolled back.
+variant is created or dropped inside a transaction that is rolled back. The two
+"without the constant pre-filter" variants change the query, not the indexes: they delete
+the two constant `ST_DWithin` lines, the same edit as the negative control in `QueryPlanIT`.
 
 * **metro**: the synthetic seeder. Six arterial corridors in Sydney and Melbourne,
   windows spread over 7 days. Space is weakly selective (corridors converge on each
@@ -332,30 +338,43 @@ variant is created or dropped inside a transaction that is rolled back.
 
 | Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) | `BY_DEMAND` access path on `trips` |
 |---|---|---:|---:|---|
-| metro | V1 as shipped (spatial GiST + temporal GiST) | 6.36 / 11.11 | 13.43 / 15.63 | Index Scan (`idx_trips_route_geog`) |
-| metro | no spatial GiST (temporal only) | 2.06 / 3.98 | 2.93 / 3.80 | Index Scan (`idx_trips_departure_window`) |
-| metro | **no GiST at all** | **206.00** / 227.17 | **1744.36** / 3107.28 | **Seq Scan** |
-| metro | V1 + composite GiST (window, geography) | 2.50 / 6.35 | 3.98 / 6.54 | Index Scan (`bx_trips`) |
-| national | V1 as shipped (spatial GiST + temporal GiST) | 0.23 / 1.25 | 0.27 / 0.93 | Index Scan (`idx_trips_route_geog`) |
-| national | no spatial GiST (temporal only) | 2.28 / 4.37 | 1.88 / 2.87 | Index Scan (`idx_trips_departure_window`) |
-| national | **no GiST at all** | **1797.49** / 2394.30 | **1416.52** / 2350.33 | **Seq Scan** |
-| national | V1 + composite GiST (window, geography) | 0.30 / 0.39 | 0.64 / 3.00 | Index Scan (`bx_trips`) |
+| metro | V1 as shipped (spatial GiST + temporal GiST) | 8.21 / 15.12 | 17.24 / 25.92 | Index Scan (`idx_trips_route_geog`) |
+| metro | V1 indexes, query without the constant pre-filter (row radius only) | 6.61 / 11.43 | 4.32 / 9.22 | Index Scan (`idx_trips_departure_window`) |
+| metro | spatial GiST only (no temporal) | 7.47 / 15.00 | 17.36 / 23.07 | Index Scan (`idx_trips_route_geog`) |
+| metro | spatial GiST only, query without the constant pre-filter | 6.17 / 11.31 | 144.44 / 155.80 | Seq Scan |
+| metro | no spatial GiST (temporal only) | 3.18 / 7.79 | 3.87 / 8.29 | Index Scan (`idx_trips_departure_window`) |
+| metro | no GiST at all | 158.38 / 204.89 | 622.33 / 667.48 | Seq Scan |
+| metro | V1 + composite GiST (window, geography) | 1.37 / 3.91 | 3.23 / 7.48 | Index Scan (`bx_trips`) |
+| national | V1 as shipped (spatial GiST + temporal GiST) | 0.22 / 0.25 | 0.23 / 0.28 | Index Scan (`idx_trips_route_geog`) |
+| national | V1 indexes, query without the constant pre-filter (row radius only) | 0.31 / 0.34 | 2.31 / 2.52 | Index Scan (`idx_trips_departure_window`) |
+| national | spatial GiST only (no temporal) | 0.16 / 0.18 | 0.17 / 0.23 | Index Scan (`idx_trips_route_geog`) |
+| national | spatial GiST only, query without the constant pre-filter | 0.21 / 0.25 | 138.07 / 181.04 | Seq Scan |
+| national | no spatial GiST (temporal only) | 1.49 / 1.61 | 1.52 / 1.96 | Index Scan (`idx_trips_departure_window`) |
+| national | no GiST at all | 756.16 / 780.97 | 602.32 / 618.61 | Seq Scan |
+| national | V1 + composite GiST (window, geography) | 0.27 / 0.33 | 0.28 / 0.31 | Index Scan (`bx_trips`) |
 
-<sub>Apple A18 Pro laptop, Docker VM with 6 vCPUs / 4 GB, `postgis/postgis:16-3.4-alpine`
-(amd64 image under emulation). Absolute numbers are pessimistic; the ratios are what
-matter.</sub>
+<sub>GitHub-hosted runner (`ubuntu-latest`, AMD EPYC 9V74, 2 vCPUs, 7.7 GB),
+`postgis/postgis:16-3.4-alpine` under Testcontainers, default PostgreSQL configuration.
+Absolute numbers move between runs and runner models; the ratios and the access paths are
+what matter.</sub>
 
 **Reading the table**
 
 1. **GiST indexes make the difference between O(n) and interactive.** Without them,
-   `BY_DEMAND` is a `Seq Scan` over 50k polylines at 1.4–1.7 s median. Depending on the
-   query and dataset, that is **30× to 7,800× slower**. `QueryPlanIT` exists to keep that regression out of `main`.
-2. **Which dimension is selective depends on how the data is distributed.** Nationally,
-   space prunes almost everything (0.27 ms vs 1.88 ms temporal-only). In a dense metro,
+   `BY_DEMAND` is a `Seq Scan` over 50k polylines at about 0.6 s median. Depending on the
+   dataset, that is **about 35× to 2,600× slower** than the shipped indexes. `QueryPlanIT`
+   exists to keep that regression out of `main`.
+2. **The constant pre-filter is what lets the demand side use the spatial index.** With
+   only the spatial GiST available, deleting it sends `BY_DEMAND` back to a `Seq Scan`
+   (138–144 ms). With the temporal GiST also present, the planner rescues the query
+   through the departure window instead (2.3–4.3 ms), so the loss is easy to miss.
+3. **Which dimension is selective depends on how the data is distributed.** Nationally,
+   space prunes almost everything (0.23 ms vs 1.52 ms temporal-only). In a dense metro,
    a 20 km box around a CBD-bound corridor holds a large share of the city, and the
    7-day window spread is the better filter. On metro data the planner still picks the
-   spatial index, which is 3–5× slower than the best available plan.
-3. **The robust fix is measured, not guessed.** A composite GiST over `(window, geography)`
+   spatial index, which is 4–5× slower than the best available plan, and slower than
+   the same query without the pre-filter.
+4. **The robust fix is measured, not guessed.** A composite GiST over `(window, geography)`
    is within a small factor of the best plan on **both** datasets. It is the candidate for
    V2; [ADR 002](docs/adr/002-dual-stdwithin-gist-indexing.md) records the trade-off
    (write amplification, index size) and why V1 ships the single-dimension indexes.
