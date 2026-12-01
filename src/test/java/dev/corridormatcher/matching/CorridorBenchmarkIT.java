@@ -4,12 +4,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.corridormatcher.IntegrationTest;
 import dev.corridormatcher.seed.SyntheticCorridorSeeder;
+import dev.corridormatcher.shared.SpatialLimits;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -32,6 +34,15 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Each index variant is created/dropped inside a transaction that is rolled back,
  * and measured with {@code EXPLAIN (ANALYZE, FORMAT JSON)} on the engine's real SQL
  * for a sample of anchors. Output: stdout and {@code target/benchmark.md}.
+ *
+ * <p>One variant changes the query instead of the indexes: it keeps every V1
+ * index and strips the two constant {@code ST_DWithin} lines, leaving only the
+ * per-row radius. That is the "before" of ADR 002, the same edit the negative
+ * control in {@code QueryPlanIT} makes.
+ *
+ * <p>For the shipped query and for that variant, the full
+ * {@code EXPLAIN (ANALYZE, BUFFERS)} text plan of {@code BY_DEMAND} on the first
+ * anchor is written to {@code target/plans/}.
  */
 @EnabledIfSystemProperty(named = "benchmark", matches = "true")
 class CorridorBenchmarkIT extends IntegrationTest {
@@ -62,11 +73,46 @@ class CorridorBenchmarkIT extends IntegrationTest {
                       FROM generate_series(1, ?)) s
             """;
 
-    private record Variant(String label, String ddl) {
+    private record Variant(String label, String ddl, boolean stripCeiling, String planFile) {
+
+        Variant(String label, String ddl) {
+            this(label, ddl, false, null);
+        }
+
+        String sql(String shipped) {
+            return stripCeiling ? withoutCeiling(shipped) : shipped;
+        }
+    }
+
+    /**
+     * The shipped SQL minus the two constant pre-filter lines. What remains
+     * filters by {@code t.detour_radius_m}, a per-row value a GiST index cannot
+     * expand its search box by. Same edit as the negative control in QueryPlanIT.
+     */
+    private static String withoutCeiling(String sql) {
+        String ceiling = ", " + SpatialLimits.MAX_DETOUR_RADIUS_M + ")";
+        String stripped = sql.lines()
+                .filter(line -> !line.stripTrailing().endsWith(ceiling))
+                .collect(Collectors.joining("\n"));
+        if (stripped.equals(sql)) {
+            throw new IllegalStateException("no constant pre-filter found to strip");
+        }
+        return stripped;
     }
 
     private static final List<Variant> VARIANTS = List.of(
-            new Variant("V1 as shipped (spatial GiST + temporal GiST)", ""),
+            new Variant("V1 as shipped (spatial GiST + temporal GiST)", "", false, "v1-as-shipped"),
+            new Variant("V1 indexes, query without the constant pre-filter (row radius only)", "",
+                    true, "without-constant-prefilter"),
+            // The same pair with the temporal indexes out of the way: when the time
+            // window is selective the planner can rescue the stripped query through
+            // idx_trips_departure_window, which hides what the pre-filter does.
+            new Variant("spatial GiST only (no temporal)",
+                    "DROP INDEX idx_trips_departure_window, idx_demands_time_window",
+                    false, "spatial-only"),
+            new Variant("spatial GiST only, query without the constant pre-filter",
+                    "DROP INDEX idx_trips_departure_window, idx_demands_time_window",
+                    true, "spatial-only-without-constant-prefilter"),
             new Variant("no spatial GiST (temporal only)",
                     "DROP INDEX idx_trips_route_geog, idx_demands_origin_geog, idx_demands_dest_geog"),
             new Variant("no GiST at all",
@@ -122,8 +168,12 @@ class CorridorBenchmarkIT extends IntegrationTest {
                         }
                     }
                 }
-                Timing byTrip = measure(MatchingSql.BY_TRIP, tripIds, "demands");
-                Timing byDemand = measure(MatchingSql.BY_DEMAND, demandIds, "trips");
+                Timing byTrip = measure(v.sql(MatchingSql.BY_TRIP), tripIds, "demands");
+                Timing byDemand = measure(v.sql(MatchingSql.BY_DEMAND), demandIds, "trips");
+                if (v.planFile() != null) {
+                    writePlan(dataset + "-by-demand-" + v.planFile() + ".txt",
+                            v.sql(MatchingSql.BY_DEMAND), demandIds.getFirst());
+                }
                 md.append(String.format(Locale.ROOT, "| %s | %s | %.2f / %.2f | %.2f / %.2f | %s |%n",
                         dataset, v.label(), byTrip.median(), byTrip.p95(),
                         byDemand.median(), byDemand.p95(), byDemand.access()));
@@ -154,6 +204,17 @@ class CorridorBenchmarkIT extends IntegrationTest {
         String json = jdbc.queryForObject("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, String.class, id);
         try {
             return JSON.readTree(json).get(0);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** The human-readable plan, with buffers, for the article and the README. */
+    private void writePlan(String fileName, String sql, UUID id) {
+        List<String> lines = jdbc.queryForList("EXPLAIN (ANALYZE, BUFFERS) " + sql, String.class, id);
+        try {
+            Path dir = Files.createDirectories(Path.of("target", "plans"));
+            Files.writeString(dir.resolve(fileName), String.join("\n", lines) + "\n");
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
