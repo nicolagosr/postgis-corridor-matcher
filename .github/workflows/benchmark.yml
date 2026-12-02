@@ -13,6 +13,8 @@ on:
     paths:
       - .github/workflows/benchmark.yml
       - src/test/java/dev/corridormatcher/matching/CorridorBenchmarkIT.java
+      - src/test/java/dev/corridormatcher/matching/RealisticDataset.java
+      - scripts/dataset/**
 
 jobs:
   benchmark:
@@ -25,6 +27,9 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
+      # Real routes in Sydney and Melbourne from public data, see docs/dataset.md.
+      - name: Build the metro-real dataset
+        run: TRIPS=${{ inputs.rows || '50000' }} DEMANDS=${{ inputs.rows || '50000' }} ./scripts/dataset/build.sh
       - name: Run CorridorBenchmarkIT
         run: ./mvnw -B test -Dtest=CorridorBenchmarkIT -Dbenchmark=true -Dbenchmark.rows=${{ inputs.rows || '50000' }}
       - name: Record the environment
@@ -64,6 +69,7 @@ jobs:
           path: |
             target/benchmark.md
             target/environment.txt
+            dataset/manifest.json
             target/plans/
 
   # What the build says when someone "simplifies" the constant pre-filter away.
