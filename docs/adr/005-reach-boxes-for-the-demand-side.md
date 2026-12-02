@@ -77,38 +77,33 @@ real routes; on the uniform data `QueryPlanIT` loads, the planner chose the boxe
 
 ## Measured consequences
 
-`CorridorBenchmarkIT`, 50,000 trips and 50,000 demands, median / p95 over 25 anchors:
+`CorridorBenchmarkIT` on a GitHub-hosted runner (2 vCPUs, commit `0bf8b39`), 50,000 trips
+and 50,000 demands, median / p95 over 25 anchors. The full table is in the README.
 
 | Dataset | Variant | `BY_DEMAND` (ms) | Publish a trip (ms) | GiST (MB) |
 |---|---|---:|---:|---:|
-| metro-real | V2, reach boxes | 92.7 / 779.3 | 1.95 | 38.0 |
-| metro-real | V1, route index and constant pre-filter | 398.2 / 1746.5 | 0.63 | 7.0 |
-| metro-real | V1 + composite GiST | 926.3 / 5657.3 | 1.63 | 13.6 |
-| metro (synthetic) | V2, reach boxes | 21.1 / 73.9 | 0.40 | 12.5 |
-| metro (synthetic) | V1 | 18.3 / 26.8 | 0.30 | 6.8 |
-| national (synthetic) | V2, reach boxes | 0.23 / 0.64 | 0.33 | 10.7 |
-| national (synthetic) | V1 | 0.42 / 3.98 | 0.24 | 5.8 |
+| metro-real | V2, reach boxes | 27.1 / 236.8 | 2.70 | 38.6 |
+| metro-real | V1, route index and constant pre-filter | 269.2 / 1237.6 | 1.13 | 7.0 |
+| metro-real | V1 + composite GiST | 221.0 / 1180.4 | 1.29 | 13.5 |
+| metro (synthetic) | V2, reach boxes | 19.1 / 45.6 | 0.68 | 12.5 |
+| metro (synthetic) | V1 | 18.0 / 20.6 | 0.45 | 6.7 |
+| national (synthetic) | V2, reach boxes | 0.33 / 0.47 | 0.61 | 10.7 |
+| national (synthetic) | V1 | 0.18 / 0.22 | 0.41 | 5.9 |
 
-<sub>One run on a developer laptop, PostGIS under emulation (amd64 image on arm64).
-Timings on this machine moved by a factor of two between runs: the V1 median on
-`metro-real` was 154, 218 and 398 ms in three of them. Read the ratios and the access
-paths, and take the absolute figures from the `benchmark` workflow.</sub>
-
-* **On real routes the search by demand is about four times faster at the median and
-  twice at the 95th percentile.** A separate comparison over 100 demands, outside the
-  benchmark, gave 35 ms against 352 ms. The plan reads a dozen to a hundred trips by
-  primary key where V1 read about 20,000 through the route index.
-* **Publishing a trip costs about three times as much**, 1.3 ms more per trip on a
-  600-vertex route: the trigger cuts the route and writes four or five boxes.
-* **Space:** 256,688 boxes for 50,000 trips. 25 MB of table, 31 MB of GiST and 13 MB of
-  primary key, next to 504 MB of `trips`.
-* **On the synthetic corridors it does not help**, and the tail is worse (74 ms against
-  27 ms at p95). Those routes have four vertices, so each is a single piece and its box
-  is the whole corridor: there is nothing for the boxes to narrow. This is the dataset
-  where the composite index looked best, and the reason it was proposed.
-* **The composite index was the slowest indexed variant on real routes in this run.**
-  In an earlier run it was a third faster than V1 at the median and level at p95. Either
-  way it is not the fix.
+* **On real routes the search by demand is ten times faster at the median and five times
+  at the 95th percentile.** For the first anchor V1 read 21,060 trips through the route
+  index and discarded all of them; V2 read 8 by primary key.
+* **Publishing a trip costs about 2.4 times as much**, 1.6 ms more on a 600-vertex
+  route: the trigger cuts the route and writes four or five boxes. (Measured before the
+  expiry index of `TripReachRetention` was added, which is one more btree to maintain.)
+* **Space:** 256,688 boxes for 50,000 trips. Measured locally: 25 MB of table, 31 MB of
+  GiST and 13 MB of primary key, next to 504 MB of `trips`.
+* **On the synthetic datasets it does not help.** Level at the median and behind at p95
+  on `metro` (46 ms against 21 ms), and slower by a fraction of a millisecond on
+  `national`. Those routes are a single piece each, so a box is the whole route grown by
+  its radius: there is nothing for the boxes to narrow, and the CTEs are overhead.
+* **The composite index gains 18 % at the median and nothing at p95 on real routes.** It
+  is the best variant on synthetic `metro`, which is why it was proposed.
 
 ## Limits
 

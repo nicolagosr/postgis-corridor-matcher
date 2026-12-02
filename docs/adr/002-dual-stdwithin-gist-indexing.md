@@ -56,7 +56,7 @@ decoration.
 This ADR first proposed a composite GiST `(window, geography)` for a V2, to be decided
 with production write rates in hand. A dataset of real routes settled it differently
 (see [ADR 005](005-reach-boxes-for-the-demand-side.md)): on 600-vertex polylines the
-composite index improves the median by about a third and leaves the tail where it was,
+composite index improves the median by about a fifth and leaves the tail where it was,
 because the cost is in the thousands of routes a 20 km box returns, whichever index
 returns them. The figures above come from four-vertex synthetic routes and should be read
 with that in mind.

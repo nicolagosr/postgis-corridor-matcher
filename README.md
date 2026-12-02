@@ -353,64 +353,76 @@ The same command runs on GitHub Actions: the `benchmark` workflow starts by hand
 (`workflow_dispatch`) or on a pull request that touches the benchmark, and uploads the
 table, the `EXPLAIN (ANALYZE, BUFFERS)` plans and the runner's environment.
 
-Datasets of **50,000 trips + 50,000 demands** each, measured with
-`EXPLAIN (ANALYZE, FORMAT JSON)` on the engine's real SQL over 25 anchors. Each index
-variant is created or dropped inside a transaction that is rolled back. The two
-"without the constant pre-filter" variants change the query, not the indexes: they delete
-the two constant `ST_DWithin` lines, the same edit as the negative control in `QueryPlanIT`.
+Three datasets of **50,000 trips + 50,000 demands** each, measured with
+`EXPLAIN (ANALYZE, FORMAT JSON)` on the engine's real SQL over 25 anchors. The first
+variant is the schema as shipped. Every other one disables the reach boxes and runs the
+predicate alone, as V1 did, with its indexes created or dropped inside a transaction that
+is rolled back. The "without the constant pre-filter" variants change the query and not
+the indexes: they delete the two constant `ST_DWithin` lines, the same edit as the
+negative control in `QueryPlanIT`. Publishing a trip is timed as 500 single-row inserts.
 
-* **metro**: the synthetic seeder. Six arterial corridors in Sydney and Melbourne,
-  windows spread over 7 days. Space is weakly selective (corridors converge on each
-  CBD); time is strongly selective.
-* **national**: short trips and demands spread uniformly over continental Australia.
-  Space is strongly selective.
+* **metro-real**: real driving routes in Sydney and Melbourne, 595 vertices on average,
+  between places drawn from open population and OpenStreetMap data, with a commuting
+  time profile. Built by `scripts/dataset/build.sh`; see [docs/dataset.md](docs/dataset.md).
+* **metro**: the synthetic seeder. Six hand-drawn corridors of four vertices in the same
+  two cities, windows spread evenly over 7 days.
+* **national**: short straight trips and demands spread uniformly over continental
+  Australia. Space is strongly selective.
 
-| Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) | `BY_DEMAND` access path on `trips` |
-|---|---|---:|---:|---|
-| metro | V1 as shipped (spatial GiST + temporal GiST) | 8.21 / 15.12 | 17.24 / 25.92 | Index Scan (`idx_trips_route_geog`) |
-| metro | V1 indexes, query without the constant pre-filter (row radius only) | 6.61 / 11.43 | 4.32 / 9.22 | Index Scan (`idx_trips_departure_window`) |
-| metro | spatial GiST only (no temporal) | 7.47 / 15.00 | 17.36 / 23.07 | Index Scan (`idx_trips_route_geog`) |
-| metro | spatial GiST only, query without the constant pre-filter | 6.17 / 11.31 | 144.44 / 155.80 | Seq Scan |
-| metro | no spatial GiST (temporal only) | 3.18 / 7.79 | 3.87 / 8.29 | Index Scan (`idx_trips_departure_window`) |
-| metro | no GiST at all | 158.38 / 204.89 | 622.33 / 667.48 | Seq Scan |
-| metro | V1 + composite GiST (window, geography) | 1.37 / 3.91 | 3.23 / 7.48 | Index Scan (`bx_trips`) |
-| national | V1 as shipped (spatial GiST + temporal GiST) | 0.22 / 0.25 | 0.23 / 0.28 | Index Scan (`idx_trips_route_geog`) |
-| national | V1 indexes, query without the constant pre-filter (row radius only) | 0.31 / 0.34 | 2.31 / 2.52 | Index Scan (`idx_trips_departure_window`) |
-| national | spatial GiST only (no temporal) | 0.16 / 0.18 | 0.17 / 0.23 | Index Scan (`idx_trips_route_geog`) |
-| national | spatial GiST only, query without the constant pre-filter | 0.21 / 0.25 | 138.07 / 181.04 | Seq Scan |
-| national | no spatial GiST (temporal only) | 1.49 / 1.61 | 1.52 / 1.96 | Index Scan (`idx_trips_departure_window`) |
-| national | no GiST at all | 756.16 / 780.97 | 602.32 / 618.61 | Seq Scan |
-| national | V1 + composite GiST (window, geography) | 0.27 / 0.33 | 0.28 / 0.31 | Index Scan (`bx_trips`) |
+| Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) | `BY_DEMAND` access path | Publish a trip, median (ms) | GiST on `trips` and `trip_reach` (MB) |
+|---|---|---:|---:|---|---:|---:|
+| metro-real | V2 as shipped (reach boxes) | 52.03 / 200.22 | 27.12 / 236.79 | Bitmap Index Scan (`idx_trip_reach`) | 2.697 | 38.6 |
+| metro-real | V1 (spatial GiST + temporal GiST) | 48.12 / 187.33 | 269.17 / 1237.57 | Index Scan (`idx_trips_route_geog`) | 1.125 | 7.0 |
+| metro-real | V1 indexes, query without the constant pre-filter (row radius only) | 16.72 / 84.65 | 146.33 / 774.32 | Bitmap Index Scan (`idx_trips_departure_window`) | 1.067 | 7.0 |
+| metro-real | spatial GiST only (no temporal) | 49.77 / 204.56 | 236.53 / 1218.66 | Index Scan (`idx_trips_route_geog`) | 0.984 | 3.9 |
+| metro-real | spatial GiST only, query without the constant pre-filter | 16.78 / 86.24 | 360.81 / 792.15 | Seq Scan | 0.994 | 3.9 |
+| metro-real | no spatial GiST (temporal only) | 190.09 / 494.62 | 252.91 / 1325.40 | Index Scan (`idx_trips_departure_window`) | 0.807 | 3.2 |
+| metro-real | no GiST at all | 282.11 / 642.43 | 429.69 / 1156.58 | Seq Scan | 0.813 | 0.0 |
+| metro-real | V1 + composite GiST (window, geography) | 44.72 / 221.08 | 220.95 / 1180.36 | Index Scan (`bx_trips`) | 1.294 | 13.5 |
+| metro | V2 as shipped (reach boxes) | 11.94 / 15.77 | 19.07 / 45.63 | Bitmap Index Scan (`idx_trip_reach`) | 0.684 | 12.5 |
+| metro | V1 (spatial GiST + temporal GiST) | 17.21 / 25.78 | 17.96 / 20.56 | Index Scan (`idx_trips_route_geog`) | 0.453 | 6.7 |
+| metro | V1 indexes, query without the constant pre-filter (row radius only) | 7.01 / 13.80 | 3.00 / 5.15 | Index Scan (`idx_trips_departure_window`) | 0.470 | 6.8 |
+| metro | spatial GiST only (no temporal) | 8.99 / 15.20 | 17.40 / 21.19 | Index Scan (`idx_trips_route_geog`) | 0.401 | 3.9 |
+| metro | spatial GiST only, query without the constant pre-filter | 10.91 / 19.29 | 166.56 / 186.20 | Seq Scan | 0.371 | 3.9 |
+| metro | no spatial GiST (temporal only) | 3.14 / 4.94 | 3.73 / 6.91 | Index Scan (`idx_trips_departure_window`) | 0.369 | 2.9 |
+| metro | no GiST at all | 170.47 / 181.10 | 721.83 / 743.61 | Seq Scan | 0.341 | 0.0 |
+| metro | V1 + composite GiST (window, geography) | 1.96 / 3.29 | 3.16 / 6.27 | Index Scan (`bx_trips`) | 0.441 | 13.3 |
+| national | V2 as shipped (reach boxes) | 0.19 / 0.24 | 0.33 / 0.47 | Bitmap Index Scan (`idx_trip_reach`) | 0.606 | 10.7 |
+| national | V1 (spatial GiST + temporal GiST) | 0.18 / 0.27 | 0.18 / 0.22 | Index Scan (`idx_trips_route_geog`) | 0.413 | 5.9 |
+| national | V1 indexes, query without the constant pre-filter (row radius only) | 0.25 / 0.31 | 1.71 / 1.94 | Index Scan (`idx_trips_departure_window`) | 0.417 | 5.9 |
+| national | spatial GiST only (no temporal) | 0.18 / 0.22 | 0.18 / 0.21 | Index Scan (`idx_trips_route_geog`) | 0.366 | 3.3 |
+| national | spatial GiST only, query without the constant pre-filter | 0.24 / 0.31 | 160.50 / 196.62 | Seq Scan | 0.364 | 3.3 |
+| national | no spatial GiST (temporal only) | 1.65 / 1.79 | 1.63 / 1.84 | Index Scan (`idx_trips_departure_window`) | 0.367 | 2.7 |
+| national | no GiST at all | 869.54 / 893.39 | 694.85 / 718.35 | Seq Scan | 0.309 | 0.0 |
+| national | V1 + composite GiST (window, geography) | 0.33 / 0.40 | 0.32 / 0.35 | Index Scan (`bx_trips`) | 0.414 | 11.6 |
 
 <sub>GitHub-hosted runner (`ubuntu-latest`, AMD EPYC 9V74, 2 vCPUs, 7.7 GB),
-`postgis/postgis:16-3.4-alpine` under Testcontainers, default PostgreSQL configuration.
-Absolute numbers move between runs and runner models; the ratios and the access paths are
-what matter.</sub>
+`postgis/postgis:16-3.4-alpine` under Testcontainers, default PostgreSQL configuration,
+commit `0bf8b39`. Absolute numbers move between runs and runner models; the ratios and
+the access paths are what matter.</sub>
 
 **Reading the table**
 
-1. **GiST indexes make the difference between O(n) and interactive.** Without them,
-   `BY_DEMAND` is a `Seq Scan` over 50k polylines at about 0.6 s median. Depending on the
-   dataset, that is **about 35× to 2,600× slower** than the shipped indexes. `QueryPlanIT`
-   exists to keep that regression out of `main`.
-2. **The constant pre-filter is what lets the demand side use the spatial index.** With
-   only the spatial GiST available, deleting it sends `BY_DEMAND` back to a `Seq Scan`
-   (138–144 ms). With the temporal GiST also present, the planner rescues the query
-   through the departure window instead (2.3–4.3 ms), so the loss is easy to miss.
-3. **Which dimension is selective depends on how the data is distributed.** Nationally,
-   space prunes almost everything (0.23 ms vs 1.52 ms temporal-only). In a dense metro,
-   a 20 km box around a CBD-bound corridor holds a large share of the city, and the
-   7-day window spread is the better filter. On metro data the planner still picks the
-   spatial index, which is 4–5× slower than the best available plan, and slower than
-   the same query without the pre-filter.
-4. **This table was measured before V2 and on synthetic routes of four vertices.** On
-   real routes the picture changes: the 20 km box returns thousands of polylines and
-   the composite index does not fix that. V2 answers it with reach boxes, measured on the
-   `metro-real` dataset ([docs/dataset.md](docs/dataset.md)) in
-   [ADR 005](docs/adr/005-reach-boxes-for-the-demand-side.md): about four times faster at
-   the median for the search by demand, for roughly three times the cost of publishing a
-   trip. The benchmark now prints a `V2 as shipped` row, a `metro-real` dataset, the cost
-   of publishing and the index size; the table above is due a fresh run of the workflow.
+1. **On real routes, the reach boxes make the search by demand ten times faster at the
+   median and five times at the 95th percentile** (27 ms against 269 ms; 237 ms against
+   1,238 ms). For the first anchor, V1 read 21,060 polylines through the route index and
+   discarded every one; V2 read 8 trips by primary key.
+2. **A 20 km box is not a filter in a city, whichever index applies it.** On `metro-real`
+   the V1 variants with a spatial index, a temporal index or the composite of both all
+   land between 220 and 270 ms. They return the same thousands of 10 kB rows.
+3. **The synthetic corridors pointed at the wrong fix.** On `metro` the composite GiST is
+   the best plan by a wide margin, and it was the follow-up ADR 002 first proposed. Those
+   routes have four vertices and trips spread evenly in time; the real ones have neither
+   property, and there the composite index gains a fifth at the median and nothing at p95.
+4. **The boxes cost a write and do nothing for short routes.** Publishing a trip goes
+   from 1.1 ms to 2.7 ms on a real route. On `metro` and `national` every route is a
+   single piece, so V2 is level with V1 at the median and a little behind at p95.
+5. **GiST indexes still make the difference between O(n) and interactive.** With none,
+   every search is a `Seq Scan` over 50,000 polylines: 0.4 to 0.9 s.
+6. **`BY_TRIP` is the same in every variant with the V1 indexes**, about 50 ms on real
+   routes: V2 does not touch the search from the trip's side.
+
+[ADR 005](docs/adr/005-reach-boxes-for-the-demand-side.md) has the decision and its limits.
 
 ---
 
