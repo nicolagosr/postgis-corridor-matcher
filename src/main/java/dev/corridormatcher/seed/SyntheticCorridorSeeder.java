@@ -141,6 +141,7 @@ public class SyntheticCorridorSeeder {
         int insertedDemands = demands == 0 ? 0 : jdbc.update(INSERT_DEMANDS, demands);
         // Fresh statistics, or the planner keeps believing the tables are empty.
         jdbc.execute("ANALYZE trips");
+        jdbc.execute("ANALYZE trip_reach");
         jdbc.execute("ANALYZE demands");
         long elapsed = (System.nanoTime() - started) / 1_000_000;
         log.info(String.format(Locale.ROOT, "Seeded %d trips and %d demands in %d ms",

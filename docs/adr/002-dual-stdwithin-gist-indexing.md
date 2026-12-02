@@ -1,6 +1,6 @@
 # ADR 002 — Dual `ST_DWithin` with a constant ceiling; functional GiST on `::geography`
 
-**Status:** Accepted (follow-up proposed below)
+**Status:** Accepted. For the search by demand, superseded by [ADR 005](005-reach-boxes-for-the-demand-side.md): the dual filter is still in the predicate and still what `BY_PAIR` and the predicate on its own rely on, and it is no longer how `BY_DEMAND` finds its trips.
 
 ## Context
 
@@ -51,13 +51,15 @@ decoration.
   on both distributions (metro 1.4 / 3.2 ms, national 0.27 / 0.28 ms for
   `BY_TRIP` / `BY_DEMAND`).
 
-## Follow-up (proposed, not in V1)
+## What happened to the proposed follow-up
 
-Add `GIST (departure_window, (route_geom::geography))` and the demand equivalents in a V2
-migration, and point `QueryPlanIT` at them. V1 ships without them on purpose: each GiST
-over a polyline adds write amplification on every publish, the composite indexes are
-larger, and the benefit only appears once a single metro dominates the data. That
-decision should be made with production write rates in hand.
+This ADR first proposed a composite GiST `(window, geography)` for a V2, to be decided
+with production write rates in hand. A dataset of real routes settled it differently
+(see [ADR 005](005-reach-boxes-for-the-demand-side.md)): on 600-vertex polylines the
+composite index improves the median by about a fifth and leaves the tail where it was,
+because the cost is in the thousands of routes a 20 km box returns, whichever index
+returns them. The figures above come from four-vertex synthetic routes and should be read
+with that in mind.
 
 ## Rejected alternatives
 

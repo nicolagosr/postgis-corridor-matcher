@@ -7,7 +7,8 @@ import dev.corridormatcher.shared.SpatialLimits;
  *
  * <p>Four queries are assembled from these fragments: candidates for a trip,
  * trips for a demand, a single (trip, demand) pair, and demand along a trip that
- * does not exist yet. Keeping one copy is not tidiness, it is correctness: "does
+ * does not exist yet. The search by demand first narrows the trips with
+ * {@link #REACHABLE_TRIPS}; the predicate that decides is still this one. Keeping one copy is not tidiness, it is correctness: "does
  * this trip serve this demand?" must have one answer regardless of which side
  * asks. {@code MatchingEngineIT} proves the symmetry, and {@code QueryPlanIT}
  * explains the very same strings, never a hand-written copy.
@@ -113,8 +114,68 @@ final class MatchingSql {
              ORDER BY calc.pickup_fraction, calc.dropoff_fraction, d.id
             """;
 
+    /**
+     * The trips whose reach boxes (V2, ADR 005) contain both ends of one demand
+     * while the windows overlap, and whose first pickup box is not after their
+     * last drop-off box. One placeholder: the demand.
+     *
+     * <p>This is a pre-filter and never a verdict. It may let through a trip the
+     * predicate then rejects; it must never hold back one the predicate would
+     * accept, which {@code TripReachIT} checks against {@link #BY_DEMAND_PREDICATE_ALONE}.
+     * The CTEs are MATERIALIZED on purpose: each is small, and inlined into the
+     * predicate they turn into a join the planner estimates badly.
+     */
+    static final String REACHABLE_TRIPS = """
+            WITH asked AS MATERIALIZED (
+                SELECT id, time_window,
+                       box(point(ST_X(origin_point), ST_Y(origin_point)))           AS origin,
+                       box(point(ST_X(destination_point), ST_Y(destination_point))) AS destination
+                  FROM demands
+                 WHERE id = ?
+            ), pickup AS MATERIALIZED (
+                SELECT r.trip_id, min(r.seq) AS first_seq
+                  FROM asked
+                  JOIN trip_reach r ON r.reach && asked.origin
+                                   AND r.departure_window && asked.time_window
+                 GROUP BY r.trip_id
+            ), dropoff AS MATERIALIZED (
+                SELECT r.trip_id, max(r.seq) AS last_seq
+                  FROM asked
+                  JOIN trip_reach r ON r.reach && asked.destination
+                                   AND r.departure_window && asked.time_window
+                 GROUP BY r.trip_id
+            ), reachable AS MATERIALIZED (
+                SELECT pickup.trip_id
+                  FROM pickup
+                  JOIN dropoff USING (trip_id)
+                 WHERE pickup.first_seq <= dropoff.last_seq
+            ), reachable_trips AS MATERIALIZED (
+                -- Read by primary key, here and nowhere else. Joined straight into
+                -- the predicate, the planner goes back to the route index and its
+                -- 20 km box, which the constant pre-filter makes look cheap.
+                SELECT t.*
+                  FROM reachable
+                  JOIN trips t ON t.id = reachable.trip_id
+            )
+            """;
+
+    static final String FROM_REACHABLE_TRIP = """
+              FROM reachable_trips t
+            """;
+
     /** From the requester's side: least total detour first; id breaks ties. */
-    static final String BY_DEMAND = SELECT_CANDIDATE + FROM_PERSISTED_TRIP + PREDICATES + """
+    static final String BY_DEMAND = REACHABLE_TRIPS + SELECT_CANDIDATE + FROM_REACHABLE_TRIP + PREDICATES + """
+               AND d.id = (SELECT id FROM asked)
+             ORDER BY calc.pickup_detour_m + calc.dropoff_detour_m, t.id
+            """;
+
+    /**
+     * {@link #BY_DEMAND} as V1 shipped it: the predicate with no pre-filter,
+     * entering {@code trips} through the route index and the constant ceiling.
+     * Not used by the engine. It is the reference the pre-filter is checked
+     * against, and the baseline the benchmark measures it against.
+     */
+    static final String BY_DEMAND_PREDICATE_ALONE = SELECT_CANDIDATE + FROM_PERSISTED_TRIP + PREDICATES + """
                AND d.id = ?
              ORDER BY calc.pickup_detour_m + calc.dropoff_detour_m, t.id
             """;

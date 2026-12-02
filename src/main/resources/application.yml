@@ -27,6 +27,9 @@ corridor:
     osrm:
       base-url: ${CORRIDOR_ROUTING_OSRM_BASE_URL:http://localhost:5000}
       timeout: 5s
+  reach:
+    # How often the reach boxes of trips whose window has ended are deleted.
+    purge-interval: ${CORRIDOR_REACH_PURGE_INTERVAL:15m}
   seed:
     # Exposes POST /api/v1/admin/seed. Disable in any shared environment.
     endpoint-enabled: ${CORRIDOR_SEED_ENDPOINT_ENABLED:true}

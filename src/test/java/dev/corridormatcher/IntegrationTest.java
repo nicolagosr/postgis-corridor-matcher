@@ -68,7 +68,7 @@ public abstract class IntegrationTest {
 
     @BeforeEach
     void cleanDatabase() {
-        jdbc.execute("TRUNCATE matches, demands, trips");
+        jdbc.execute("TRUNCATE matches, demands, trip_reach, trips");
     }
 
     protected static GeoPoint north(GeoPoint p, double metres) {

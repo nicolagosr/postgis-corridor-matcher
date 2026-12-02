@@ -94,6 +94,7 @@ final class RealisticDataset {
                 }
                 st.execute("DROP TABLE ds_routes, ds_trips, ds_demands");
                 st.execute("ANALYZE trips");
+                st.execute("ANALYZE trip_reach");
                 st.execute("ANALYZE demands");
             }
             return null;

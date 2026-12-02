@@ -17,7 +17,7 @@ that SQL **correct** (one predicate, enforced symmetry, database-level invariant
 
 ```
 docker compose up --build        # PostGIS + API on :8080, schema migrated by Flyway
-./mvnw test                      # 68 tests, real PostGIS via Testcontainers, incl. query-plan checks
+./mvnw test                      # 73 tests, real PostGIS via Testcontainers, incl. query-plan checks
 ```
 
 ---
@@ -158,7 +158,7 @@ flowchart LR
 
     JTS & JDS & JME & JMS & SS --> PG[(PostgreSQL 16<br/>+ PostGIS 3.4)]
     OR -. HTTP .-> OSRM[(OSRM)]
-    FW[Flyway V1] --> PG
+    FW[Flyway V1, V2] --> PG
 ```
 
 ```
@@ -170,7 +170,7 @@ src/main/java/dev/corridormatcher
 ├── matching/   MatchingEngine, MatchService, MatchStatus, MatchingSql ← the core
 ├── seed/       SyntheticCorridorSeeder (set-based, reproducible via setseed)
 └── web/        REST controllers + problem-detail mapping
-src/main/resources/db/migration/V1__init_postgis_schema.sql
+src/main/resources/db/migration/V1__init_postgis_schema.sql, V2__trip_reach.sql
 ```
 
 ---
@@ -180,7 +180,9 @@ src/main/resources/db/migration/V1__init_postgis_schema.sql
 A demand `d` is a candidate for a trip `t` iff **all** of the following hold. They are
 defined once, in [`MatchingSql`](src/main/java/dev/corridormatcher/matching/MatchingSql.java),
 and four queries are assembled from that one definition: `BY_TRIP`, `BY_DEMAND`, `BY_PAIR`
-(re-validating a proposal) and `PROSPECTIVE_TRIP` (inverse demand).
+(re-validating a proposal) and `PROSPECTIVE_TRIP` (inverse demand). `BY_DEMAND` first narrows
+the trips with the [reach boxes](#reach-boxes-the-per-trip-radius-inside-the-index); the
+definition that decides is the same.
 
 1. `t` is `PUBLISHED` and its departure window has not ended.
 2. `d` is in the `available_demands` view: `OPEN`, not expired, and without a committed
@@ -211,6 +213,32 @@ constant `20000` can. It never drops a true match, because the
 that the Java constant and the CHECK stay the same number, and includes a negative
 control showing the route index **disappears from the plan** when the constant is removed.
 See [ADR 002](docs/adr/002-dual-stdwithin-gist-indexing.md).
+
+### Reach boxes: the per-trip radius, inside the index
+
+The constant keeps the route index usable, and on real data that is not enough. A 20 km
+box around a point in a city touches most of the routes in it: on 50,000 real routes the
+index hands back about 20,000 polylines for one demand, and the filter throws nearly all
+of them away.
+
+V2 puts the radius on the other side of the comparison. Each published route is cut into
+pieces of at most 128 edges, and `trip_reach` stores the bounding box of each piece
+**already grown by that trip's own radius**, next to the departure window:
+
+```sql
+-- pieces that can pick this demand up, by index alone
+  FROM trip_reach r
+ WHERE r.reach && box(point(origin_lon, origin_lat))   -- the trip's real radius, not 20 km
+   AND r.departure_window && demand.time_window
+```
+
+The search by demand asks that twice, for the pickup and for the drop-off, keeps the trips
+that have both in an order a vehicle can drive, and only then reads their polylines. The
+boxes never decide a match: the seven conditions above run unchanged on what they let
+through. A pre-filter can only be wrong by leaving a valid trip out, so `TripReachIT`
+compares it with the predicate alone, demand by demand, on routes and distances chosen to
+sit on the edge of the boxes. The database maintains the table with a trigger, and only
+for `PUBLISHED` trips. See [ADR 005](docs/adr/005-reach-boxes-for-the-demand-side.md).
 
 ---
 
@@ -307,7 +335,8 @@ planner behaviour.
 |---|---|
 | `MatchingEngineIT` | Wrong direction discarded (straight and L-shaped polylines); geodesic radius at 4 km in / 6 km out; per-trip radius; disjoint, touching (half-open) and overlapping windows; expired demand; seats, parcel volume / weight / fragility; mixed passenger + parcel trips; own demand excluded; committed and withdrawn demand disappear; **exact symmetry** of `BY_TRIP` vs `BY_DEMAND` vs `BY_PAIR` over a randomised 5×60 grid; **inverse demand equals what the published trip matches**. |
 | `OccupancyAndConcurrencyIT` | Disjoint legs share a seat; overlapping legs over capacity rejected; peak found at an *interior* breakpoint; multi-seat bookings; parcel volume/weight per segment; cancellation frees capacity; state machine under lock; **12 concurrent accepts on a 3-seat trip → exactly 3**; **one demand on 6 trips → exactly 1**; **a shuffled 48-task accept/cancel storm across trips → zero deadlocks, no double-commit, no oversell**; withdraw racing accept. |
-| `QueryPlanIT` | Loads 5k + 5k rows, runs `EXPLAIN (FORMAT JSON)` on the **engine's own SQL strings**, walks the plan tree and **fails the build on a `Seq Scan`** over `trips`/`demands`, or if no `Index Scan`/`Bitmap Index Scan` hits the geography GiST indexes. Also: negative control without the constant pre-filter; `CHECK` ↔ `SpatialLimits.MAX_DETOUR_RADIUS_M` sync; indexes defined on the `::geography` expression. |
+| `QueryPlanIT` | Loads 5k + 5k rows, runs `EXPLAIN (FORMAT JSON)` on the **engine's own SQL strings**, walks the plan tree and **fails the build on a `Seq Scan`** over `trips`/`demands`/`trip_reach`, or if no `Index Scan`/`Bitmap Index Scan` hits the expected GiST index: the reach boxes for `BY_DEMAND`, the geography indexes for the rest. Also: negative control without the constant pre-filter; `CHECK` ↔ `SpatialLimits.MAX_DETOUR_RADIUS_M` sync; indexes defined on the `::geography` expression. |
+| `TripReachIT` | **The reach pre-filter never loses a match**: `BY_DEMAND` equals the predicate with no pre-filter for every demand, over routes with edges up to 40 km and demands placed at 97–103 % of the radius. One box per 128 edges; boxes follow radius, window and status changes; deleted with the trip; purged once the window has ended. |
 | `ApiIT` | Full lifecycle over HTTP, polymorphic JSON, 201/400/404/409 problem details, inverse-demand endpoint persists nothing. |
 | `SyntheticCorridorSeederIT` | Seeded rows satisfy every CHECK and produce matches; same seed ⇒ same geometry. |
 | Unit tests | `MatchStatus` transition table, both routers (OSRM via `MockRestServiceServer`), Java-side invariants mirroring the CHECKs. |
@@ -324,60 +353,78 @@ The same command runs on GitHub Actions: the `benchmark` workflow starts by hand
 (`workflow_dispatch`) or on a pull request that touches the benchmark, and uploads the
 table, the `EXPLAIN (ANALYZE, BUFFERS)` plans and the runner's environment.
 
-Two datasets of **50,000 trips + 50,000 demands** each, measured with
-`EXPLAIN (ANALYZE, FORMAT JSON)` on the engine's real SQL over 25 anchors. Each index
-variant is created or dropped inside a transaction that is rolled back. The two
-"without the constant pre-filter" variants change the query, not the indexes: they delete
-the two constant `ST_DWithin` lines, the same edit as the negative control in `QueryPlanIT`.
+Three datasets of **50,000 trips + 50,000 demands** each, measured with
+`EXPLAIN (ANALYZE, FORMAT JSON)` on the engine's real SQL over 25 anchors. The first
+variant is the schema as shipped. Every other one disables the reach boxes and runs the
+predicate alone, as V1 did, with its indexes created or dropped inside a transaction that
+is rolled back. The "without the constant pre-filter" variants change the query and not
+the indexes: they delete the two constant `ST_DWithin` lines, the same edit as the
+negative control in `QueryPlanIT`. Publishing a trip is timed as 500 single-row inserts.
 
-* **metro**: the synthetic seeder. Six arterial corridors in Sydney and Melbourne,
-  windows spread over 7 days. Space is weakly selective (corridors converge on each
-  CBD); time is strongly selective.
-* **national**: short trips and demands spread uniformly over continental Australia.
-  Space is strongly selective.
+* **metro-real**: real driving routes in Sydney and Melbourne, 595 vertices on average,
+  between places drawn from open population and OpenStreetMap data, with a commuting
+  time profile. Built by `scripts/dataset/build.sh`; see [docs/dataset.md](docs/dataset.md).
+* **metro**: the synthetic seeder. Six hand-drawn corridors of four vertices in the same
+  two cities, windows spread evenly over 7 days.
+* **national**: short straight trips and demands spread uniformly over continental
+  Australia. Space is strongly selective.
 
-| Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) | `BY_DEMAND` access path on `trips` |
-|---|---|---:|---:|---|
-| metro | V1 as shipped (spatial GiST + temporal GiST) | 8.21 / 15.12 | 17.24 / 25.92 | Index Scan (`idx_trips_route_geog`) |
-| metro | V1 indexes, query without the constant pre-filter (row radius only) | 6.61 / 11.43 | 4.32 / 9.22 | Index Scan (`idx_trips_departure_window`) |
-| metro | spatial GiST only (no temporal) | 7.47 / 15.00 | 17.36 / 23.07 | Index Scan (`idx_trips_route_geog`) |
-| metro | spatial GiST only, query without the constant pre-filter | 6.17 / 11.31 | 144.44 / 155.80 | Seq Scan |
-| metro | no spatial GiST (temporal only) | 3.18 / 7.79 | 3.87 / 8.29 | Index Scan (`idx_trips_departure_window`) |
-| metro | no GiST at all | 158.38 / 204.89 | 622.33 / 667.48 | Seq Scan |
-| metro | V1 + composite GiST (window, geography) | 1.37 / 3.91 | 3.23 / 7.48 | Index Scan (`bx_trips`) |
-| national | V1 as shipped (spatial GiST + temporal GiST) | 0.22 / 0.25 | 0.23 / 0.28 | Index Scan (`idx_trips_route_geog`) |
-| national | V1 indexes, query without the constant pre-filter (row radius only) | 0.31 / 0.34 | 2.31 / 2.52 | Index Scan (`idx_trips_departure_window`) |
-| national | spatial GiST only (no temporal) | 0.16 / 0.18 | 0.17 / 0.23 | Index Scan (`idx_trips_route_geog`) |
-| national | spatial GiST only, query without the constant pre-filter | 0.21 / 0.25 | 138.07 / 181.04 | Seq Scan |
-| national | no spatial GiST (temporal only) | 1.49 / 1.61 | 1.52 / 1.96 | Index Scan (`idx_trips_departure_window`) |
-| national | no GiST at all | 756.16 / 780.97 | 602.32 / 618.61 | Seq Scan |
-| national | V1 + composite GiST (window, geography) | 0.27 / 0.33 | 0.28 / 0.31 | Index Scan (`bx_trips`) |
+| Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) | `BY_DEMAND` access path | Publish a trip, median (ms) | GiST on `trips` and `trip_reach` (MB) |
+|---|---|---:|---:|---|---:|---:|
+| metro-real | V2 as shipped (reach boxes) | 52.03 / 200.22 | 27.12 / 236.79 | Bitmap Index Scan (`idx_trip_reach`) | 2.697 | 38.6 |
+| metro-real | V1 (spatial GiST + temporal GiST) | 48.12 / 187.33 | 269.17 / 1237.57 | Index Scan (`idx_trips_route_geog`) | 1.125 | 7.0 |
+| metro-real | V1 indexes, query without the constant pre-filter (row radius only) | 16.72 / 84.65 | 146.33 / 774.32 | Bitmap Index Scan (`idx_trips_departure_window`) | 1.067 | 7.0 |
+| metro-real | spatial GiST only (no temporal) | 49.77 / 204.56 | 236.53 / 1218.66 | Index Scan (`idx_trips_route_geog`) | 0.984 | 3.9 |
+| metro-real | spatial GiST only, query without the constant pre-filter | 16.78 / 86.24 | 360.81 / 792.15 | Seq Scan | 0.994 | 3.9 |
+| metro-real | no spatial GiST (temporal only) | 190.09 / 494.62 | 252.91 / 1325.40 | Index Scan (`idx_trips_departure_window`) | 0.807 | 3.2 |
+| metro-real | no GiST at all | 282.11 / 642.43 | 429.69 / 1156.58 | Seq Scan | 0.813 | 0.0 |
+| metro-real | V1 + composite GiST (window, geography) | 44.72 / 221.08 | 220.95 / 1180.36 | Index Scan (`bx_trips`) | 1.294 | 13.5 |
+| metro | V2 as shipped (reach boxes) | 11.94 / 15.77 | 19.07 / 45.63 | Bitmap Index Scan (`idx_trip_reach`) | 0.684 | 12.5 |
+| metro | V1 (spatial GiST + temporal GiST) | 17.21 / 25.78 | 17.96 / 20.56 | Index Scan (`idx_trips_route_geog`) | 0.453 | 6.7 |
+| metro | V1 indexes, query without the constant pre-filter (row radius only) | 7.01 / 13.80 | 3.00 / 5.15 | Index Scan (`idx_trips_departure_window`) | 0.470 | 6.8 |
+| metro | spatial GiST only (no temporal) | 8.99 / 15.20 | 17.40 / 21.19 | Index Scan (`idx_trips_route_geog`) | 0.401 | 3.9 |
+| metro | spatial GiST only, query without the constant pre-filter | 10.91 / 19.29 | 166.56 / 186.20 | Seq Scan | 0.371 | 3.9 |
+| metro | no spatial GiST (temporal only) | 3.14 / 4.94 | 3.73 / 6.91 | Index Scan (`idx_trips_departure_window`) | 0.369 | 2.9 |
+| metro | no GiST at all | 170.47 / 181.10 | 721.83 / 743.61 | Seq Scan | 0.341 | 0.0 |
+| metro | V1 + composite GiST (window, geography) | 1.96 / 3.29 | 3.16 / 6.27 | Index Scan (`bx_trips`) | 0.441 | 13.3 |
+| national | V2 as shipped (reach boxes) | 0.19 / 0.24 | 0.33 / 0.47 | Bitmap Index Scan (`idx_trip_reach`) | 0.606 | 10.7 |
+| national | V1 (spatial GiST + temporal GiST) | 0.18 / 0.27 | 0.18 / 0.22 | Index Scan (`idx_trips_route_geog`) | 0.413 | 5.9 |
+| national | V1 indexes, query without the constant pre-filter (row radius only) | 0.25 / 0.31 | 1.71 / 1.94 | Index Scan (`idx_trips_departure_window`) | 0.417 | 5.9 |
+| national | spatial GiST only (no temporal) | 0.18 / 0.22 | 0.18 / 0.21 | Index Scan (`idx_trips_route_geog`) | 0.366 | 3.3 |
+| national | spatial GiST only, query without the constant pre-filter | 0.24 / 0.31 | 160.50 / 196.62 | Seq Scan | 0.364 | 3.3 |
+| national | no spatial GiST (temporal only) | 1.65 / 1.79 | 1.63 / 1.84 | Index Scan (`idx_trips_departure_window`) | 0.367 | 2.7 |
+| national | no GiST at all | 869.54 / 893.39 | 694.85 / 718.35 | Seq Scan | 0.309 | 0.0 |
+| national | V1 + composite GiST (window, geography) | 0.33 / 0.40 | 0.32 / 0.35 | Index Scan (`bx_trips`) | 0.414 | 11.6 |
 
 <sub>GitHub-hosted runner (`ubuntu-latest`, AMD EPYC 9V74, 2 vCPUs, 7.7 GB),
-`postgis/postgis:16-3.4-alpine` under Testcontainers, default PostgreSQL configuration.
-Absolute numbers move between runs and runner models; the ratios and the access paths are
-what matter.</sub>
+`postgis/postgis:16-3.4-alpine` under Testcontainers, default PostgreSQL configuration,
+commit `0bf8b39`. Absolute numbers move between runs and runner models; the ratios and
+the access paths are what matter.</sub>
 
 **Reading the table**
 
-1. **GiST indexes make the difference between O(n) and interactive.** Without them,
-   `BY_DEMAND` is a `Seq Scan` over 50k polylines at about 0.6 s median. Depending on the
-   dataset, that is **about 35× to 2,600× slower** than the shipped indexes. `QueryPlanIT`
-   exists to keep that regression out of `main`.
-2. **The constant pre-filter is what lets the demand side use the spatial index.** With
-   only the spatial GiST available, deleting it sends `BY_DEMAND` back to a `Seq Scan`
-   (138–144 ms). With the temporal GiST also present, the planner rescues the query
-   through the departure window instead (2.3–4.3 ms), so the loss is easy to miss.
-3. **Which dimension is selective depends on how the data is distributed.** Nationally,
-   space prunes almost everything (0.23 ms vs 1.52 ms temporal-only). In a dense metro,
-   a 20 km box around a CBD-bound corridor holds a large share of the city, and the
-   7-day window spread is the better filter. On metro data the planner still picks the
-   spatial index, which is 4–5× slower than the best available plan, and slower than
-   the same query without the pre-filter.
-4. **The robust fix is measured, not guessed.** A composite GiST over `(window, geography)`
-   is within a small factor of the best plan on **both** datasets. It is the candidate for
-   V2; [ADR 002](docs/adr/002-dual-stdwithin-gist-indexing.md) records the trade-off
-   (write amplification, index size) and why V1 ships the single-dimension indexes.
+1. **On real routes, the reach boxes make the search by demand ten times faster at the
+   median and five times at the 95th percentile** (27 ms against 269 ms; 237 ms against
+   1,238 ms). For the first anchor, V1 read 21,060 polylines through the route index and
+   discarded every one; V2 read 8 trips by primary key.
+2. **A 20 km box is not a filter in a city, whichever index applies it.** On `metro-real`
+   the V1 variants with a spatial index, a temporal index or the composite of both all
+   land between 220 and 270 ms. They return the same thousands of 10 kB rows.
+3. **The synthetic corridors pointed at the wrong fix.** On `metro` the composite GiST is
+   the best plan by a wide margin, and it was the follow-up ADR 002 first proposed. Those
+   routes have four vertices and trips spread evenly in time; the real ones have neither
+   property, and there the composite index gains a fifth at the median and nothing at p95.
+4. **The boxes cost a write and do nothing for short routes.** Publishing a trip goes
+   from 1.1 ms to 2.7 ms on a real route. On `metro` and `national` every route is a
+   single piece, so V2 is level with V1 at the median and a little behind at p95.
+5. **GiST indexes still make the difference between O(n) and interactive.** With none,
+   the search by demand is a `Seq Scan` over 50,000 polylines: 0.4 to 0.7 s.
+6. **V2 does not touch `BY_TRIP`**, about 50 ms on real routes. The two variants without
+   the constant pre-filter are three times faster there (17 ms). From the trip's side the
+   radius is known before the scan, so the constant only widens the search to 20 km. It
+   is the open item for the search from the trip.
+
+[ADR 005](docs/adr/005-reach-boxes-for-the-demand-side.md) has the decision and its limits.
 
 ---
 
@@ -388,6 +435,7 @@ what matter.</sub>
 | `corridor.routing.provider` / `CORRIDOR_ROUTING_PROVIDER` | `deterministic` | `deterministic` or `osrm` |
 | `corridor.routing.osrm.base-url` / `CORRIDOR_ROUTING_OSRM_BASE_URL` | `http://localhost:5000` | OSRM endpoint |
 | `corridor.routing.osrm.timeout` | `5s` | Connect + read timeout |
+| `corridor.reach.purge-interval` / `CORRIDOR_REACH_PURGE_INTERVAL` | `15m` | How often reach boxes of departed trips are deleted |
 | `corridor.seed.endpoint-enabled` / `CORRIDOR_SEED_ENDPOINT_ENABLED` | `true` | Expose `POST /api/v1/admin/seed` |
 | `corridor.seed.on-startup` / `CORRIDOR_SEED_ON_STARTUP` | `false` | Seed once into an empty DB at boot |
 | `corridor.seed.trips` / `.demands` | `50000` | Rows for the startup seed |
@@ -423,6 +471,7 @@ Known simplifications, each a reasonable next step:
 | [002](docs/adr/002-dual-stdwithin-gist-indexing.md) | Dual `ST_DWithin` with a constant ceiling, functional GiST on `::geography` |
 | [003](docs/adr/003-polymorphic-passenger-parcel-domain.md) | One engine, one table, a sealed `Load` for passengers and parcels |
 | [004](docs/adr/004-polyline-routing-and-direction-invariants.md) | Full-resolution polylines behind a `Router`; direction as a database invariant |
+| [005](docs/adr/005-reach-boxes-for-the-demand-side.md) | Reach boxes: the per-trip radius stored in the index, for the search by demand |
 
 ## License
 
