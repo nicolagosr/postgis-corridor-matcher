@@ -37,10 +37,10 @@ class SyntheticCorridorSeederIT extends IntegrationTest {
     void sameSeedSameGeometry() {
         seeder.seed(300, 0, 7);
         String first = jdbc.queryForObject(GEOMETRY_FINGERPRINT, String.class);
-        jdbc.execute("TRUNCATE matches, demands, trips");
+        jdbc.execute("TRUNCATE matches, demands, trip_reach, trips");
         seeder.seed(300, 0, 7);
         String second = jdbc.queryForObject(GEOMETRY_FINGERPRINT, String.class);
-        jdbc.execute("TRUNCATE matches, demands, trips");
+        jdbc.execute("TRUNCATE matches, demands, trip_reach, trips");
         seeder.seed(300, 0, 8);
         String other = jdbc.queryForObject(GEOMETRY_FINGERPRINT, String.class);
 

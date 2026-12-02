@@ -17,7 +17,7 @@ that SQL **correct** (one predicate, enforced symmetry, database-level invariant
 
 ```
 docker compose up --build        # PostGIS + API on :8080, schema migrated by Flyway
-./mvnw test                      # 68 tests, real PostGIS via Testcontainers, incl. query-plan checks
+./mvnw test                      # 72 tests, real PostGIS via Testcontainers, incl. query-plan checks
 ```
 
 ---
@@ -158,7 +158,7 @@ flowchart LR
 
     JTS & JDS & JME & JMS & SS --> PG[(PostgreSQL 16<br/>+ PostGIS 3.4)]
     OR -. HTTP .-> OSRM[(OSRM)]
-    FW[Flyway V1] --> PG
+    FW[Flyway V1, V2] --> PG
 ```
 
 ```
@@ -170,7 +170,7 @@ src/main/java/dev/corridormatcher
 ├── matching/   MatchingEngine, MatchService, MatchStatus, MatchingSql ← the core
 ├── seed/       SyntheticCorridorSeeder (set-based, reproducible via setseed)
 └── web/        REST controllers + problem-detail mapping
-src/main/resources/db/migration/V1__init_postgis_schema.sql
+src/main/resources/db/migration/V1__init_postgis_schema.sql, V2__trip_reach.sql
 ```
 
 ---
@@ -180,7 +180,9 @@ src/main/resources/db/migration/V1__init_postgis_schema.sql
 A demand `d` is a candidate for a trip `t` iff **all** of the following hold. They are
 defined once, in [`MatchingSql`](src/main/java/dev/corridormatcher/matching/MatchingSql.java),
 and four queries are assembled from that one definition: `BY_TRIP`, `BY_DEMAND`, `BY_PAIR`
-(re-validating a proposal) and `PROSPECTIVE_TRIP` (inverse demand).
+(re-validating a proposal) and `PROSPECTIVE_TRIP` (inverse demand). `BY_DEMAND` first narrows
+the trips with the [reach boxes](#reach-boxes-the-per-trip-radius-inside-the-index); the
+definition that decides is the same.
 
 1. `t` is `PUBLISHED` and its departure window has not ended.
 2. `d` is in the `available_demands` view: `OPEN`, not expired, and without a committed
@@ -211,6 +213,32 @@ constant `20000` can. It never drops a true match, because the
 that the Java constant and the CHECK stay the same number, and includes a negative
 control showing the route index **disappears from the plan** when the constant is removed.
 See [ADR 002](docs/adr/002-dual-stdwithin-gist-indexing.md).
+
+### Reach boxes: the per-trip radius, inside the index
+
+The constant keeps the route index usable, and on real data that is not enough. A 20 km
+box around a point in a city touches most of the routes in it: on 50,000 real routes the
+index hands back about 20,000 polylines for one demand, and the filter throws nearly all
+of them away.
+
+V2 puts the radius on the other side of the comparison. Each published route is cut into
+pieces of at most 128 edges, and `trip_reach` stores the bounding box of each piece
+**already grown by that trip's own radius**, next to the departure window:
+
+```sql
+-- pieces that can pick this demand up, by index alone
+  FROM trip_reach r
+ WHERE r.reach && box(point(origin_lon, origin_lat))   -- the trip's real radius, not 20 km
+   AND r.departure_window && demand.time_window
+```
+
+The search by demand asks that twice, for the pickup and for the drop-off, keeps the trips
+that have both in an order a vehicle can drive, and only then reads their polylines. The
+boxes never decide a match: the seven conditions above run unchanged on what they let
+through. A pre-filter can only be wrong by leaving a valid trip out, so `TripReachIT`
+compares it with the predicate alone, demand by demand, on routes and distances chosen to
+sit on the edge of the boxes. The database maintains the table with a trigger, and only
+for `PUBLISHED` trips. See [ADR 005](docs/adr/005-reach-boxes-for-the-demand-side.md).
 
 ---
 
@@ -307,7 +335,8 @@ planner behaviour.
 |---|---|
 | `MatchingEngineIT` | Wrong direction discarded (straight and L-shaped polylines); geodesic radius at 4 km in / 6 km out; per-trip radius; disjoint, touching (half-open) and overlapping windows; expired demand; seats, parcel volume / weight / fragility; mixed passenger + parcel trips; own demand excluded; committed and withdrawn demand disappear; **exact symmetry** of `BY_TRIP` vs `BY_DEMAND` vs `BY_PAIR` over a randomised 5×60 grid; **inverse demand equals what the published trip matches**. |
 | `OccupancyAndConcurrencyIT` | Disjoint legs share a seat; overlapping legs over capacity rejected; peak found at an *interior* breakpoint; multi-seat bookings; parcel volume/weight per segment; cancellation frees capacity; state machine under lock; **12 concurrent accepts on a 3-seat trip → exactly 3**; **one demand on 6 trips → exactly 1**; **a shuffled 48-task accept/cancel storm across trips → zero deadlocks, no double-commit, no oversell**; withdraw racing accept. |
-| `QueryPlanIT` | Loads 5k + 5k rows, runs `EXPLAIN (FORMAT JSON)` on the **engine's own SQL strings**, walks the plan tree and **fails the build on a `Seq Scan`** over `trips`/`demands`, or if no `Index Scan`/`Bitmap Index Scan` hits the geography GiST indexes. Also: negative control without the constant pre-filter; `CHECK` ↔ `SpatialLimits.MAX_DETOUR_RADIUS_M` sync; indexes defined on the `::geography` expression. |
+| `QueryPlanIT` | Loads 5k + 5k rows, runs `EXPLAIN (FORMAT JSON)` on the **engine's own SQL strings**, walks the plan tree and **fails the build on a `Seq Scan`** over `trips`/`demands`/`trip_reach`, or if no `Index Scan`/`Bitmap Index Scan` hits the expected GiST index: the reach boxes for `BY_DEMAND`, the geography indexes for the rest. Also: negative control without the constant pre-filter; `CHECK` ↔ `SpatialLimits.MAX_DETOUR_RADIUS_M` sync; indexes defined on the `::geography` expression. |
+| `TripReachIT` | **The reach pre-filter never loses a match**: `BY_DEMAND` equals the predicate with no pre-filter for every demand, over routes with edges up to 40 km and demands placed at 97–103 % of the radius. One box per 128 edges; boxes follow radius, window and status changes; deleted with the trip. |
 | `ApiIT` | Full lifecycle over HTTP, polymorphic JSON, 201/400/404/409 problem details, inverse-demand endpoint persists nothing. |
 | `SyntheticCorridorSeederIT` | Seeded rows satisfy every CHECK and produce matches; same seed ⇒ same geometry. |
 | Unit tests | `MatchStatus` transition table, both routers (OSRM via `MockRestServiceServer`), Java-side invariants mirroring the CHECKs. |
@@ -324,7 +353,7 @@ The same command runs on GitHub Actions: the `benchmark` workflow starts by hand
 (`workflow_dispatch`) or on a pull request that touches the benchmark, and uploads the
 table, the `EXPLAIN (ANALYZE, BUFFERS)` plans and the runner's environment.
 
-Two datasets of **50,000 trips + 50,000 demands** each, measured with
+Datasets of **50,000 trips + 50,000 demands** each, measured with
 `EXPLAIN (ANALYZE, FORMAT JSON)` on the engine's real SQL over 25 anchors. Each index
 variant is created or dropped inside a transaction that is rolled back. The two
 "without the constant pre-filter" variants change the query, not the indexes: they delete
@@ -374,10 +403,14 @@ what matter.</sub>
    7-day window spread is the better filter. On metro data the planner still picks the
    spatial index, which is 4–5× slower than the best available plan, and slower than
    the same query without the pre-filter.
-4. **The robust fix is measured, not guessed.** A composite GiST over `(window, geography)`
-   is within a small factor of the best plan on **both** datasets. It is the candidate for
-   V2; [ADR 002](docs/adr/002-dual-stdwithin-gist-indexing.md) records the trade-off
-   (write amplification, index size) and why V1 ships the single-dimension indexes.
+4. **This table was measured before V2 and on synthetic routes of four vertices.** On
+   real routes the picture changes: the 20 km box returns thousands of polylines and
+   the composite index does not fix that. V2 answers it with reach boxes, measured on the
+   `metro-real` dataset ([docs/dataset.md](docs/dataset.md)) in
+   [ADR 005](docs/adr/005-reach-boxes-for-the-demand-side.md): about four times faster at
+   the median for the search by demand, for roughly three times the cost of publishing a
+   trip. The benchmark now prints a `V2 as shipped` row, a `metro-real` dataset, the cost
+   of publishing and the index size; the table above is due a fresh run of the workflow.
 
 ---
 
@@ -423,6 +456,7 @@ Known simplifications, each a reasonable next step:
 | [002](docs/adr/002-dual-stdwithin-gist-indexing.md) | Dual `ST_DWithin` with a constant ceiling, functional GiST on `::geography` |
 | [003](docs/adr/003-polymorphic-passenger-parcel-domain.md) | One engine, one table, a sealed `Load` for passengers and parcels |
 | [004](docs/adr/004-polyline-routing-and-direction-invariants.md) | Full-resolution polylines behind a `Router`; direction as a database invariant |
+| [005](docs/adr/005-reach-boxes-for-the-demand-side.md) | Reach boxes: the per-trip radius stored in the index, for the search by demand |
 
 ## License
 

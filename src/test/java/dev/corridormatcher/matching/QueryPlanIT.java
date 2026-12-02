@@ -78,6 +78,7 @@ class QueryPlanIT extends IntegrationTest {
 
         // Without fresh statistics the planner still believes the tables are empty.
         jdbc.execute("ANALYZE trips");
+        jdbc.execute("ANALYZE trip_reach");
         jdbc.execute("ANALYZE demands");
         jdbc.execute("ANALYZE matches");
     }
@@ -92,9 +93,20 @@ class QueryPlanIT extends IntegrationTest {
     }
 
     @Test
-    @DisplayName("BY_DEMAND enters trips through the route geography GiST index")
-    void byDemandUsesRouteIndex() {
+    @DisplayName("BY_DEMAND finds its trips through the reach boxes, then reads them by primary key")
+    void byDemandEntersThroughReachBoxes() {
         Plan plan = explain(MatchingSql.BY_DEMAND, demand.id());
+
+        plan.assertNoSeqScanOn("demands", "trips", "trip_reach");
+        plan.assertUsesIndexOn("idx_trip_reach");
+        // The route index and its 20 km box are what V2 exists to avoid.
+        assertThat(plan.indexNames()).doesNotContain("idx_trips_route_geog");
+    }
+
+    @Test
+    @DisplayName("the predicate alone still enters trips through the route geography GiST index")
+    void byDemandUsesRouteIndex() {
+        Plan plan = explain(MatchingSql.BY_DEMAND_PREDICATE_ALONE, demand.id());
 
         plan.assertNoSeqScanOn("demands", "trips");
         plan.assertUsesIndexOn("idx_trips_route_geog");
@@ -117,14 +129,14 @@ class QueryPlanIT extends IntegrationTest {
         // Strip exactly the two constant ST_DWithin lines. What remains filters by
         // t.detour_radius_m, a per-row value a GiST cannot expand its search box by.
         String ceiling = ", " + SpatialLimits.MAX_DETOUR_RADIUS_M + ")";
-        List<String> shipped = MatchingSql.BY_DEMAND.lines().toList();
+        List<String> shipped = MatchingSql.BY_DEMAND_PREDICATE_ALONE.lines().toList();
         List<String> kept = shipped.stream()
                 .filter(line -> !line.stripTrailing().endsWith(ceiling))
                 .toList();
         // Counted, not compared as strings: rejoining the lines drops the trailing
         // newline, so "differs from BY_DEMAND" holds even when nothing was stripped.
         assertThat(shipped.size() - kept.size())
-                .as("constant ST_DWithin lines stripped from BY_DEMAND")
+                .as("constant ST_DWithin lines stripped from BY_DEMAND_PREDICATE_ALONE")
                 .isEqualTo(2);
         String withoutCeiling = String.join("\n", kept);
 

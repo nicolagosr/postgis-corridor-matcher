@@ -42,7 +42,11 @@ import org.springframework.transaction.support.TransactionTemplate;
  * <p>Reads are half of the trade-off. For each variant the benchmark also
  * publishes {@value #PUBLISHES} trips one statement at a time, the way the
  * application does, and reports the median cost of one insert and the size of
- * the GiST indexes on {@code trips}.
+ * the GiST indexes on {@code trips} and {@code trip_reach}.
+ *
+ * <p>The first variant is the schema as shipped: V2, where the search by demand
+ * goes through the reach boxes (ADR 005). Every other variant disables them and
+ * runs the predicate alone, as V1 did.
  *
  * <p>One variant changes the query instead of the indexes: it keeps every V1
  * index and strips the two constant {@code ST_DWithin} lines, leaving only the
@@ -94,7 +98,18 @@ class CorridorBenchmarkIT extends IntegrationTest {
                       FROM generate_series(1, ?)) s
             """;
 
-    private record Variant(String label, String ddl, boolean stripCeiling, String planFile) {
+    /**
+     * Takes V2 back out, so that every other variant is measured as V1 was: no
+     * reach boxes to maintain when a trip is published, and none to search.
+     */
+    private static final String WITHOUT_REACH =
+            "ALTER TABLE trips DISABLE TRIGGER trips_reach_insert; DROP INDEX idx_trip_reach;";
+
+    private record Variant(String label, String ddl, boolean stripCeiling, String planFile, boolean reach) {
+
+        Variant(String label, String ddl, boolean stripCeiling, String planFile) {
+            this(label, WITHOUT_REACH + ddl, stripCeiling, planFile, false);
+        }
 
         Variant(String label, String ddl) {
             this(label, ddl, false, null);
@@ -102,6 +117,11 @@ class CorridorBenchmarkIT extends IntegrationTest {
 
         String sql(String shipped) {
             return stripCeiling ? withoutCeiling(shipped) : shipped;
+        }
+
+        /** V2 searches by demand through the boxes; V1 is the predicate with no pre-filter. */
+        String byDemand() {
+            return reach ? MatchingSql.BY_DEMAND : sql(MatchingSql.BY_DEMAND_PREDICATE_ALONE);
         }
     }
 
@@ -125,7 +145,8 @@ class CorridorBenchmarkIT extends IntegrationTest {
     }
 
     private static final List<Variant> VARIANTS = List.of(
-            new Variant("V1 as shipped (spatial GiST + temporal GiST)", "", false, "v1-as-shipped"),
+            new Variant("V2 as shipped (reach boxes)", "", false, "v2-as-shipped", true),
+            new Variant("V1 (spatial GiST + temporal GiST)", "", false, "v1-as-shipped"),
             new Variant("V1 indexes, query without the constant pre-filter (row radius only)", "",
                     true, "without-constant-prefilter"),
             // The same pair with the temporal indexes out of the way: when the time
@@ -161,15 +182,15 @@ class CorridorBenchmarkIT extends IntegrationTest {
                 "%,d trips + %,d demands per dataset; median / p95 `Execution Time` over %d anchors.%n%n",
                 rows, rows, SAMPLES));
         md.append("| Dataset | Indexes | `BY_TRIP` median / p95 (ms) | `BY_DEMAND` median / p95 (ms) "
-                + "| `BY_DEMAND` access path on `trips` | Publish a trip, median (ms) "
-                + "| GiST on `trips` (MB) |\n");
+                + "| `BY_DEMAND` access path | Publish a trip, median (ms) "
+                + "| GiST on `trips` and `trip_reach` (MB) |\n");
         md.append("|---|---|---:|---:|---|---:|---:|\n");
 
         Path dataset = Path.of(System.getProperty("benchmark.dataset", "dataset"));
         if (RealisticDataset.isAvailable(dataset)) {
             RealisticDataset.load(jdbc, dataset, rows);
             runDataset("metro-real", md);
-            jdbc.execute("TRUNCATE matches, demands, trips");
+            jdbc.execute("TRUNCATE matches, demands, trip_reach, trips");
         } else {
             System.out.println("No dataset in " + dataset.toAbsolutePath()
                     + ": skipping metro-real (run scripts/dataset/build.sh)");
@@ -178,10 +199,11 @@ class CorridorBenchmarkIT extends IntegrationTest {
         seeder.seed(rows, rows, 42);
         runDataset("metro", md);
 
-        jdbc.execute("TRUNCATE matches, demands, trips");
+        jdbc.execute("TRUNCATE matches, demands, trip_reach, trips");
         jdbc.update(NATIONAL_TRIPS, rows);
         jdbc.update(NATIONAL_DEMANDS, rows);
         jdbc.execute("ANALYZE trips");
+        jdbc.execute("ANALYZE trip_reach");
         jdbc.execute("ANALYZE demands");
         runDataset("national", md);
 
@@ -204,10 +226,9 @@ class CorridorBenchmarkIT extends IntegrationTest {
                     }
                 }
                 Timing byTrip = measure(v.sql(MatchingSql.BY_TRIP), tripIds, "demands");
-                Timing byDemand = measure(v.sql(MatchingSql.BY_DEMAND), demandIds, "trips");
+                Timing byDemand = measure(v.byDemand(), demandIds, v.reach() ? "trip_reach" : "trips");
                 if (v.planFile() != null) {
-                    writePlan(dataset + "-by-demand-" + v.planFile() + ".txt",
-                            v.sql(MatchingSql.BY_DEMAND), demandIds.getFirst());
+                    writePlan(dataset + "-by-demand-" + v.planFile() + ".txt", v.byDemand(), demandIds.getFirst());
                 }
                 // Sized before the inserts below, which would only add to it.
                 double gistMb = jdbc.queryForObject("""
@@ -215,7 +236,7 @@ class CorridorBenchmarkIT extends IntegrationTest {
                           FROM pg_index i
                           JOIN pg_class c ON c.oid = i.indexrelid
                           JOIN pg_am a ON a.oid = c.relam
-                         WHERE i.indrelid = 'trips'::regclass AND a.amname = 'gist'
+                         WHERE i.indrelid IN ('trips'::regclass, 'trip_reach'::regclass) AND a.amname = 'gist'
                         """, Double.class);
                 double publish = publishCost(tripIds);
                 md.append(String.format(Locale.ROOT, "| %s | %s | %.2f / %.2f | %.2f / %.2f | %s | %.3f | %.1f |%n",
