@@ -112,8 +112,10 @@ paths, and take the absolute figures from the `benchmark` workflow.</sub>
 
 ## Limits
 
-* **Expired trips keep their boxes** until their status changes. The index discards them
-  by window, so they cost space and not time; a retention job is out of scope here.
+* **Expired trips keep their boxes for up to `corridor.reach.purge-interval`** (15
+  minutes by default), when `TripReachRetention` deletes them. Until then the index
+  discards them by window, so they cost space and never a wrong answer. The trip row
+  stays; only its boxes go.
 * **Routes that cross the antimeridian** are not supported, here or by the planar
   direction check that was already in place.
 * **128 edges per piece** was the best of 32, 64, 128 and 256 on `metro-real`. It is a

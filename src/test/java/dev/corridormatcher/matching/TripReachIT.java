@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 
 /**
  * The reach boxes of V2 (ADR 005) are a pre-filter in front of the predicate.
@@ -17,6 +18,9 @@ import org.junit.jupiter.api.Test;
  * predicate run with no pre-filter at all.
  */
 class TripReachIT extends IntegrationTest {
+
+    @Autowired
+    TripReachRetention retention;
 
     private static final String IDS = "SELECT trip_id FROM (%s) q ORDER BY trip_id";
 
@@ -127,5 +131,24 @@ class TripReachIT extends IntegrationTest {
 
         jdbc.update("DELETE FROM trips WHERE id = ?", trip.id());
         assertThat(jdbc.queryForObject("SELECT count(*) FROM trip_reach", Integer.class)).isZero();
+    }
+
+    @Test
+    @DisplayName("the purge drops the boxes of trips whose window has ended, and only those")
+    void expiredBoxesArePurged() {
+        Trip upcoming = aTrip().publish();
+        Trip departed = aTrip().publish();
+        jdbc.update("UPDATE trips SET departure_window = tstzrange(now() - interval '3 hours', "
+                + "now() - interval '1 hour') WHERE id = ?", departed.id());
+        String boxes = "SELECT count(*) FROM trip_reach WHERE trip_id = ?";
+        assertThat(jdbc.queryForObject(boxes, Integer.class, departed.id())).isPositive();
+
+        assertThat(retention.purgeExpired()).isPositive();
+
+        assertThat(jdbc.queryForObject(boxes, Integer.class, departed.id())).isZero();
+        assertThat(jdbc.queryForObject(boxes, Integer.class, upcoming.id())).isPositive();
+        assertThat(jdbc.queryForObject("SELECT status FROM trips WHERE id = ?", String.class, departed.id()))
+                .as("the trip itself is history and stays").isEqualTo("PUBLISHED");
+        assertThat(retention.purgeExpired()).isZero();
     }
 }

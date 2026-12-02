@@ -17,7 +17,7 @@ that SQL **correct** (one predicate, enforced symmetry, database-level invariant
 
 ```
 docker compose up --build        # PostGIS + API on :8080, schema migrated by Flyway
-./mvnw test                      # 72 tests, real PostGIS via Testcontainers, incl. query-plan checks
+./mvnw test                      # 73 tests, real PostGIS via Testcontainers, incl. query-plan checks
 ```
 
 ---
@@ -336,7 +336,7 @@ planner behaviour.
 | `MatchingEngineIT` | Wrong direction discarded (straight and L-shaped polylines); geodesic radius at 4 km in / 6 km out; per-trip radius; disjoint, touching (half-open) and overlapping windows; expired demand; seats, parcel volume / weight / fragility; mixed passenger + parcel trips; own demand excluded; committed and withdrawn demand disappear; **exact symmetry** of `BY_TRIP` vs `BY_DEMAND` vs `BY_PAIR` over a randomised 5×60 grid; **inverse demand equals what the published trip matches**. |
 | `OccupancyAndConcurrencyIT` | Disjoint legs share a seat; overlapping legs over capacity rejected; peak found at an *interior* breakpoint; multi-seat bookings; parcel volume/weight per segment; cancellation frees capacity; state machine under lock; **12 concurrent accepts on a 3-seat trip → exactly 3**; **one demand on 6 trips → exactly 1**; **a shuffled 48-task accept/cancel storm across trips → zero deadlocks, no double-commit, no oversell**; withdraw racing accept. |
 | `QueryPlanIT` | Loads 5k + 5k rows, runs `EXPLAIN (FORMAT JSON)` on the **engine's own SQL strings**, walks the plan tree and **fails the build on a `Seq Scan`** over `trips`/`demands`/`trip_reach`, or if no `Index Scan`/`Bitmap Index Scan` hits the expected GiST index: the reach boxes for `BY_DEMAND`, the geography indexes for the rest. Also: negative control without the constant pre-filter; `CHECK` ↔ `SpatialLimits.MAX_DETOUR_RADIUS_M` sync; indexes defined on the `::geography` expression. |
-| `TripReachIT` | **The reach pre-filter never loses a match**: `BY_DEMAND` equals the predicate with no pre-filter for every demand, over routes with edges up to 40 km and demands placed at 97–103 % of the radius. One box per 128 edges; boxes follow radius, window and status changes; deleted with the trip. |
+| `TripReachIT` | **The reach pre-filter never loses a match**: `BY_DEMAND` equals the predicate with no pre-filter for every demand, over routes with edges up to 40 km and demands placed at 97–103 % of the radius. One box per 128 edges; boxes follow radius, window and status changes; deleted with the trip; purged once the window has ended. |
 | `ApiIT` | Full lifecycle over HTTP, polymorphic JSON, 201/400/404/409 problem details, inverse-demand endpoint persists nothing. |
 | `SyntheticCorridorSeederIT` | Seeded rows satisfy every CHECK and produce matches; same seed ⇒ same geometry. |
 | Unit tests | `MatchStatus` transition table, both routers (OSRM via `MockRestServiceServer`), Java-side invariants mirroring the CHECKs. |
@@ -421,6 +421,7 @@ what matter.</sub>
 | `corridor.routing.provider` / `CORRIDOR_ROUTING_PROVIDER` | `deterministic` | `deterministic` or `osrm` |
 | `corridor.routing.osrm.base-url` / `CORRIDOR_ROUTING_OSRM_BASE_URL` | `http://localhost:5000` | OSRM endpoint |
 | `corridor.routing.osrm.timeout` | `5s` | Connect + read timeout |
+| `corridor.reach.purge-interval` / `CORRIDOR_REACH_PURGE_INTERVAL` | `15m` | How often reach boxes of departed trips are deleted |
 | `corridor.seed.endpoint-enabled` / `CORRIDOR_SEED_ENDPOINT_ENABLED` | `true` | Expose `POST /api/v1/admin/seed` |
 | `corridor.seed.on-startup` / `CORRIDOR_SEED_ON_STARTUP` | `false` | Seed once into an empty DB at boot |
 | `corridor.seed.trips` / `.demands` | `50000` | Rows for the startup seed |

@@ -69,6 +69,8 @@ CREATE TABLE trip_reach (
 );
 
 CREATE INDEX idx_trip_reach ON trip_reach USING GIST (reach, departure_window);
+-- For the periodic purge of boxes whose window has ended (TripReachRetention).
+CREATE INDEX idx_trip_reach_expiry ON trip_reach (upper(departure_window));
 
 -- Only PUBLISHED trips can match, so only they have boxes: the table follows
 -- the live offer, not the history. Maintained by the database for the same
