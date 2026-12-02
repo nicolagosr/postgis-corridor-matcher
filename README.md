@@ -418,9 +418,11 @@ the access paths are what matter.</sub>
    from 1.1 ms to 2.7 ms on a real route. On `metro` and `national` every route is a
    single piece, so V2 is level with V1 at the median and a little behind at p95.
 5. **GiST indexes still make the difference between O(n) and interactive.** With none,
-   every search is a `Seq Scan` over 50,000 polylines: 0.4 to 0.9 s.
-6. **`BY_TRIP` is the same in every variant with the V1 indexes**, about 50 ms on real
-   routes: V2 does not touch the search from the trip's side.
+   the search by demand is a `Seq Scan` over 50,000 polylines: 0.4 to 0.7 s.
+6. **V2 does not touch `BY_TRIP`**, about 50 ms on real routes. The two variants without
+   the constant pre-filter are three times faster there (17 ms). From the trip's side the
+   radius is known before the scan, so the constant only widens the search to 20 km. It
+   is the open item for the search from the trip.
 
 [ADR 005](docs/adr/005-reach-boxes-for-the-demand-side.md) has the decision and its limits.
 
